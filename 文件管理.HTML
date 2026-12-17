@@ -1,6 +1,6 @@
 ﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<!DOCTYPE html>
 <!--
-  思维导图网页版 · 文件管理器        当前版本 2.00
+  思维导图网页版 · 文件管理器        当前版本 2.01
   ★ 版本规则(改代码者必读): 每次修改 +0.01, 2.99 升 3.0。
     改完必须同步"三处版本号", 三处一致才算改完:
       ① 本备注的「当前版本」
@@ -16,7 +16,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>文件管理 v2.00</title>
+<title>文件管理 v2.01</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:#fff;height:100vh;display:flex;flex-direction:column;overflow:hidden;padding-bottom:40px}
@@ -46,7 +46,7 @@ body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:#fff;heig
 <body>
 <div id="mainUI">
 <div class="header">
-  <h3>📁 文件管理 <span id="appVersionBadge" class="app-ver" title="思维导图网页版 文件管理器 版本号">v2.00</span></h3>
+  <h3>📁 文件管理 <span id="appVersionBadge" class="app-ver" title="思维导图网页版 文件管理器 版本号">v2.01</span></h3>
   <div class="header-right">
     <span>路径:</span>
     <span id="folderPath" style="font-weight:bold;color:#b8860b">/</span>
@@ -97,6 +97,7 @@ body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:#fff;heig
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 10px">
         <div><label style="font-size:11px;color:#666">键名统一前缀</label><input id="syncAppPrefix" type="text" readonly title="所有localStorage键名的前缀，用于区分不同项目，更换应用时需改代码" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888;font-family:monospace"></div>
         <div><label style="font-size:11px;color:#666">操作目标表格</label><input id="syncSheetName" type="text" readonly title="WPS多维表格中用于存储数据的表名，更换应用时需改代码" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888"></div>
+        <div style="grid-column:1/-1"><label style="font-size:11px;color:#666">所在云文档</label><input id="syncCloudFile" type="text" readonly title="操作目标表格所在的云端文件（名称 + 文件ID），用于确认当前锚定的是哪个文件；换文件时需改代码" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888"></div>
         <div style="grid-column:1/-1"><label style="font-size:11px;color:#666">云函数地址</label><input id="syncApiUrl" type="text" readonly title="AirScript云函数的API入口地址" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888;font-family:monospace"></div>
         <div style="grid-column:1/-1"><label style="font-size:11px;color:#666">脚本地址</label><input id="syncWebhookUrl" type="text" readonly title="WPS脚本的webhook地址，用于触发云端同步任务" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888;font-family:monospace"></div>
         <div style="grid-column:1/-1"><label style="font-size:11px;color:#666">AirScript Token</label><input id="syncToken" type="text" readonly placeholder="未设置" title="AirScript执行令牌，部分脚本需要此token才能运行" style="width:100%;padding:3px 6px;border:1px solid #d0d0d0;border-radius:3px;font-size:11px;margin-top:2px;background:#e8e8e8;color:#888;font-family:monospace"></div>
@@ -211,6 +212,9 @@ function initAuthBar(){
 
 // 存储键名生成函数：所有 localStorage 键通过此函数生成
 function K(suffix){return APP_PREFIX+'_'+suffix}
+
+// 操作目标表格所在的云端文件（名称仅用于界面确认；文件ID运行时从 webhook 地址解析）
+const CLOUD_FILE_NAME='粘贴板（脑图拼音挑战等）';
 
 const DEFAULT_SYNC_CONFIG={enabled:true,apiUrl:PRIMARY_API_URLS[0],webhookUrl:'https://www.kdocs.cn/api/v3/ide/file/519302387327/script/V2-6Hg523EokclFFy9zaeym1P/sync_task',token:'',autoSaveInterval:5,cloudCheckInterval:5,syncThreshold:10,syncDeltaInterval:5,sheetName:'自用脑图',retryCount:5,retryInterval:2,conflictMode:'manual',semiAutoThreshold:100,semiAutoDownloadLoss:4,semiAutoUploadLoss:4,taskInterval:0,appPrefix:'mindmap',cacheMaxUsage:0.7,cacheMaxFileChars:1000000,mirrorPrefix:'★'};
 
@@ -2617,6 +2621,8 @@ function showSyncSettings(){
   document.getElementById('syncWebhookUrl').value=config.webhookUrl||'';
   document.getElementById('syncToken').value=config.token||'';
   document.getElementById('syncSheetName').value=config.sheetName||'';
+  const _fm=(config.webhookUrl||'').match(/\/file\/(\d+)\//);
+  document.getElementById('syncCloudFile').value=CLOUD_FILE_NAME+(_fm?('　·　文件ID '+_fm[1]):'');
   document.getElementById('syncConflictMode').value=config.conflictMode||'manual';
   document.getElementById('syncMirrorPrefix').value=config.mirrorPrefix||'★';
   document.getElementById('syncSemiAutoThreshold').value=config.semiAutoThreshold||100;
