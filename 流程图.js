@@ -10,11 +10,14 @@
 
   let doc = null;
   let active = false;
-  let sel = null;
+  let sel = null;          // 单选：{type:'node'|'edge', id}
+  let selNodes = [];       // 多选节点 id 列表（单选时也包含 1 个）
   let hist = [], hIdx = -1;
   let zoom = 1, px = 0, py = 0;
   let layer = null, svg = null, world = null, toolbar = null;
   let drag = null, connect = null, tempPath = null;
+  let marquee = null;
+  let spaceDown = false;
   let editing = false;
   let closeEditor = null;
   let needFit = false;
@@ -91,7 +94,7 @@
     const v = doc.view || {};
     zoom = Math.min(3, Math.max(0.25, num(v.zoom, 1)));
     px = num(v.px, 0); py = num(v.py, 0);
-    active = true; sel = null; hist = []; hIdx = -1; needFit = true;
+    active = true; sel = null; selNodes = []; hist = []; hIdx = -1; needFit = true;
     ensureLayer();
     layer.style.display = 'block';
     const c = document.getElementById('canvas');
@@ -101,11 +104,14 @@
   }
 
   function reset() {
-    active = false; doc = null; sel = null; drag = null; connect = null;
+    active = false; doc = null; sel = null; selNodes = []; drag = null; connect = null;
+    spaceDown = false;
+    if (marquee) { marquee.remove(); marquee = null; }
     if (closeEditor) closeEditor(false);
     if (tempPath) { tempPath.remove(); tempPath = null; }
     editing = false;
     if (layer) layer.style.display = 'none';
+    if (svg) svg.style.cursor = '';
     const c = document.getElementById('canvas');
     if (c) c.style.display = '';
     const ed = document.getElementById('flow-inline');
@@ -134,6 +140,9 @@
     '#flow-colors i{display:inline-block;width:16px;height:16px;border-radius:4px;border:1px solid #c9d2e0;cursor:pointer}' +
     '.flow-node{cursor:move}.flow-shape{stroke:#93a1b5;stroke-width:1.4}' +
     '.flow-node.sel .flow-shape{stroke:#4a90d9;stroke-width:2.2}' +
+    '.flow-node.multi .flow-shape{stroke:#f59e0b;stroke-width:2.4}' +
+    '.flow-marquee{fill:rgba(74,144,217,.10);stroke:#4a90d9;stroke-width:1;stroke-dasharray:5 4;pointer-events:none}' +
+    '#flow-selinfo{color:#4a90d9;font-size:11px;font-weight:600}' +
     '.flow-text{font-size:13px;fill:#2b3445;font-family:"Microsoft YaHei","PingFang SC",sans-serif;pointer-events:none;user-select:none}' +
     '.flow-port{fill:#fff;stroke:#4a90d9;stroke-width:1.5;opacity:0;transition:opacity .12s;cursor:crosshair}' +
     '.flow-node:hover .flow-port,.flow-node.sel .flow-port{opacity:1}' +
@@ -162,16 +171,20 @@
       '<span class="ft-group">' + Object.keys(SHAPES).map(function (k) {
         return '<button data-add="' + k + '" title="新增' + SHAPES[k].label.replace(/^[^\s]+\s/, '') + '节点">' + SHAPES[k].label + '</button>';
       }).join('') + '</span>' +
+      '<span class="ft-group"><button data-act="child" title="给选中节点加子节点（Tab）">＋子节点</button>' +
+      '<button data-act="sib" title="在选中节点下方加同级节点（Enter）">＋同级</button></span>' +
       '<span class="ft-group" id="flow-colors">' + COLORS.map(function (c) {
         return '<i data-color="' + c + '" style="background:' + c + '"></i>';
       }).join('') + '</span>' +
       '<span class="ft-group"><button data-act="layout" title="自动整理成上下分层">⇅ 整理</button>' +
+      '<button data-act="tree" title="按父子关系整理成向右生长的树">⇉ 树状</button>' +
       '<button data-act="fit" title="适应窗口">⤢ 适应</button>' +
       '<button data-act="reset" title="回到 100%">1:1</button></span>' +
       '<span class="ft-group"><button data-act="undo" title="撤销">↶</button><button data-act="redo" title="重做">↷</button>' +
       '<button data-act="del" title="删除选中（Delete）">🗑</button></span>' +
       '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button></span>' +
-      '<span class="ft-hint">双击节点改名 · 从节点四边圆点拖出连线 · 空白处拖动平移 · 滚轮缩放</span>' +
+      '<span id="flow-selinfo"></span>' +
+      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级</span>' +
       '</div>' +
       '<svg id="flow-canvas"><defs>' +
       '<pattern id="flowGrid" width="20" height="20" patternUnits="userSpaceOnUse">' +
@@ -202,6 +215,9 @@
       else if (act === 'redo') redo();
       else if (act === 'del') delSel();
       else if (act === 'layout') autoLayout();
+      else if (act === 'tree') treeLayout();
+      else if (act === 'child') addChild();
+      else if (act === 'sib') addSibling();
       else if (act === 'demo') showDemoMenu(b);
     });
 
@@ -223,20 +239,38 @@
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     svg.addEventListener('dblclick', onDbl);
+    svg.addEventListener('contextmenu', function (e) { if (active) e.preventDefault(); });
+
+    document.addEventListener('keyup', function (e) {
+      if (e.code === 'Space' || e.key === ' ') { spaceDown = false; updateCursor(); }
+    }, true);
+    window.addEventListener('blur', function () { spaceDown = false; updateCursor(); });
 
     document.addEventListener('keydown', function (e) {
       if (!active || editing) return;
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable) return;
+      if (e.code === 'Space' || e.key === ' ') { spaceDown = true; updateCursor(); e.preventDefault(); return; }
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); e.stopImmediatePropagation(); undo(); return; }
       if (ctrl && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); e.stopImmediatePropagation(); redo(); return; }
       if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); e.stopImmediatePropagation(); delSel(); return; }
-      if (e.key === 'Escape') { sel = null; draw(); e.stopImmediatePropagation(); return; }
+      if (e.key === 'Tab' && selNodes.length && tag !== 'BUTTON' && tag !== 'SELECT') {
+        e.preventDefault(); e.stopImmediatePropagation(); addChild(); return;
+      }
+      if (e.key === 'Enter' && selNodes.length && tag !== 'BUTTON' && tag !== 'SELECT') {
+        e.preventDefault(); e.stopImmediatePropagation(); addSibling(); return;
+      }
+      if (e.key === 'Escape') { sel = null; selNodes = []; draw(); e.stopImmediatePropagation(); return; }
       if (e.key === '=' || e.key === '+') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1.2); return; }
       if (e.key === '-') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1 / 1.2); return; }
       if (e.key === '0') { e.preventDefault(); e.stopImmediatePropagation(); fit(); return; }
     }, true);
+  }
+
+  function updateCursor() {
+    if (!svg) return;
+    svg.style.cursor = spaceDown ? 'grab' : '';
   }
 
   // ---------- 坐标 ----------
@@ -284,6 +318,13 @@
     });
 
     doc.nodes.forEach(function (n) { world.appendChild(nodeEl(n)); });
+    updateSelInfo();
+  }
+
+  function updateSelInfo() {
+    const el = document.getElementById('flow-selinfo');
+    if (!el) return;
+    el.textContent = selNodes.length ? '已选 ' + selNodes.length + ' 个' : '';
   }
 
   function byId(id) { return doc.nodes.find(function (n) { return n.id === id; }); }
@@ -292,7 +333,7 @@
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('data-node', n.id);
     g.setAttribute('transform', 'translate(' + n.x + ',' + n.y + ')');
-    g.setAttribute('class', 'flow-node' + (sel && sel.type === 'node' && sel.id === n.id ? ' sel' : ''));
+    g.setAttribute('class', nodeClass(n.id));
 
     const sh = document.createElementNS(NS, 'path');
     sh.setAttribute('d', shapePath(n));
@@ -321,6 +362,11 @@
       g.appendChild(c);
     });
     return g;
+  }
+
+  function nodeClass(id) {
+    const on = selNodes.indexOf(id) >= 0;
+    return 'flow-node' + (on ? ' sel' : '') + (on && selNodes.length > 1 ? ' multi' : '');
   }
 
   function shapePath(n) {
@@ -408,8 +454,19 @@
   // ---------- 交互 ----------
   function onDown(e) {
     if (!active) return;
-    if (e.button !== 0 && e.button !== 1) return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
     if (editing) finishEditing();
+    // 点画布后让工具栏按钮失焦，否则 Tab/Enter 会被按钮吃掉
+    if (document.activeElement && document.activeElement.tagName === 'BUTTON' && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+    // 平移：中键 / 右键 / 空格+左键
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && spaceDown)) {
+      drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py };
+      svg.style.cursor = 'grabbing';
+      e.preventDefault();
+      return;
+    }
     // 提交编辑可能触发重绘，这里重新取一次当前坐标下的真实元素
     const hit = document.elementFromPoint(e.clientX, e.clientY) || e.target;
     const port = hit.closest ? hit.closest('[data-port]') : null;
@@ -424,7 +481,7 @@
       tempPath.setAttribute('marker-end', 'url(#flowArrow)');
       tempPath.setAttribute('pointer-events', 'none');
       world.appendChild(tempPath);
-      if (!sel || sel.type !== 'node' || sel.id !== id) { sel = { type: 'node', id: id }; paintSel(); }
+      if (selNodes.indexOf(id) < 0) { selNodes = [id]; sel = { type: 'node', id: id }; paintSel(); }
       try { svg.setPointerCapture(e.pointerId); } catch (err) { }
       e.preventDefault();
       return;
@@ -433,20 +490,50 @@
       const id = nodeG.getAttribute('data-node');
       const n = byId(id);
       if (!n) return;
-      if (!sel || sel.type !== 'node' || sel.id !== id) { sel = { type: 'node', id: id }; paintSel(); }
+      if (e.shiftKey) {
+        const i = selNodes.indexOf(id);
+        if (i >= 0) {
+          selNodes.splice(i, 1);
+          if (sel && sel.type === 'node' && sel.id === id) {
+            sel = selNodes.length ? { type: 'node', id: selNodes[selNodes.length - 1] } : null;
+          }
+        } else {
+          selNodes.push(id); sel = { type: 'node', id: id };
+        }
+        paintSel();
+        e.preventDefault();
+        return;
+      }
+      if (selNodes.indexOf(id) < 0) {
+        selNodes = [id]; sel = { type: 'node', id: id }; paintSel();
+      } else {
+        sel = { type: 'node', id: id };
+      }
       const p0 = toWorld(e.clientX, e.clientY);
-      drag = { kind: 'node', id: id, dx: p0.x - n.x, dy: p0.y - n.y, moved: false };
+      const ids = selNodes.slice();
+      drag = {
+        kind: 'node', p0: p0, moved: false,
+        orig: ids.map(function (x) { const q = byId(x); return { id: x, x: q.x, y: q.y }; })
+      };
       e.preventDefault();
       return;
     }
     if (edgeG) {
       const id = edgeG.getAttribute('data-edge');
-      if (!sel || sel.type !== 'edge' || sel.id !== id) { sel = { type: 'edge', id: id }; paintSel(); }
+      sel = { type: 'edge', id: id }; selNodes = [];
+      paintSel();
       e.preventDefault();
       return;
     }
-    if (sel) { sel = null; paintSel(); }
-    drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py };
+    // 空白处左键拖动 = 框选（Shift 追加）
+    if (!e.shiftKey) { sel = null; selNodes = []; paintSel(); }
+    drag = { kind: 'box', sx: e.clientX, sy: e.clientY, add: !!e.shiftKey, moved: false };
+    if (!marquee) {
+      marquee = document.createElementNS(NS, 'rect');
+      marquee.setAttribute('class', 'flow-marquee');
+      svg.appendChild(marquee);
+    }
+    marquee.style.display = '';
     e.preventDefault();
   }
 
@@ -456,10 +543,11 @@
     for (let i = 0; i < world.children.length; i++) {
       const el = world.children[i];
       const nid = el.getAttribute ? el.getAttribute('data-node') : null;
-      if (nid != null) { el.setAttribute('class', 'flow-node' + (sel && sel.type === 'node' && sel.id === nid ? ' sel' : '')); continue; }
+      if (nid != null) { el.setAttribute('class', nodeClass(nid)); continue; }
       const eid = el.getAttribute ? el.getAttribute('data-edge') : null;
       if (eid != null) el.setAttribute('class', 'flow-edge' + (sel && sel.type === 'edge' && sel.id === eid ? ' sel' : ''));
     }
+    updateSelInfo();
   }
 
   function onMove(e) {
@@ -478,12 +566,27 @@
       draw();
       return;
     }
+    if (drag.kind === 'box') {
+      const r = svg.getBoundingClientRect();
+      const x = Math.min(drag.sx, e.clientX) - r.left;
+      const y = Math.min(drag.sy, e.clientY) - r.top;
+      marquee.setAttribute('x', x); marquee.setAttribute('y', y);
+      marquee.setAttribute('width', Math.abs(e.clientX - drag.sx));
+      marquee.setAttribute('height', Math.abs(e.clientY - drag.sy));
+      if (Math.abs(e.clientX - drag.sx) > 3 || Math.abs(e.clientY - drag.sy) > 3) drag.moved = true;
+      return;
+    }
     if (drag.kind === 'node') {
-      const n = byId(drag.id); if (!n) return;
       const p = toWorld(e.clientX, e.clientY);
-      let nx = Math.round((p.x - drag.dx) / SNAP) * SNAP;
-      let ny = Math.round((p.y - drag.dy) / SNAP) * SNAP;
-      if (nx !== n.x || ny !== n.y) { n.x = nx; n.y = ny; drag.moved = true; draw(); }
+      const dx = Math.round((p.x - drag.p0.x) / SNAP) * SNAP;
+      const dy = Math.round((p.y - drag.p0.y) / SNAP) * SNAP;
+      let changed = false;
+      drag.orig.forEach(function (o) {
+        const n = byId(o.id); if (!n) return;
+        const nx = o.x + dx, ny = o.y + dy;
+        if (nx !== n.x || ny !== n.y) { n.x = nx; n.y = ny; changed = true; }
+      });
+      if (changed) { drag.moved = true; draw(); }
     }
   }
 
@@ -497,7 +600,9 @@
       const tgt = el && el.closest ? el.closest('[data-node]') : null;
       if (tgt) {
         const to = tgt.getAttribute('data-node');
-        if (to !== from && !doc.edges.some(function (x) { return x.from === from && x.to === to; })) {
+        if (to === from) { /* 自连忽略 */ }
+        else if (hasEdge(from, to)) { toast('这两个节点之间已经有连线了'); }
+        else {
           doc.edges.push({ id: uid(), from: from, to: to, fs: side, ts: opposite(side) });
           snap(); markDirty();
         }
@@ -506,7 +611,25 @@
       return;
     }
     if (drag && drag.kind === 'node' && drag.moved) { snap(); markDirty(); }
-    if (drag && drag.kind === 'pan') commitView();
+    if (drag && drag.kind === 'pan') { commitView(); svg.style.cursor = spaceDown ? 'grab' : ''; }
+    if (drag && drag.kind === 'box') {
+      if (marquee) marquee.style.display = 'none';
+      if (drag.moved) {
+        const a = toWorld(Math.min(drag.sx, e.clientX), Math.min(drag.sy, e.clientY));
+        const b = toWorld(Math.max(drag.sx, e.clientX), Math.max(drag.sy, e.clientY));
+        const hitIds = doc.nodes.filter(function (n) {
+          return n.x < b.x && n.x + n.w > a.x && n.y < b.y && n.y + n.h > a.y;
+        }).map(function (n) { return n.id; });
+        let ids = hitIds;
+        if (drag.add) {
+          ids = selNodes.slice();
+          hitIds.forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+        }
+        selNodes = ids;
+        sel = ids.length ? { type: 'node', id: ids[ids.length - 1] } : null;
+        paintSel();
+      }
+    }
     drag = null;
   }
 
@@ -521,6 +644,8 @@
     if (edgeG) { editEdge(edgeG.getAttribute('data-edge')); return; }
     const p = toWorld(e.clientX, e.clientY);
     const id = addNodeAt('process', p.x, p.y, '新节点');
+    selNodes = [id]; sel = { type: 'node', id: id };
+    snap(); markDirty(); draw();
     setTimeout(function () { editNode(id); }, 30);
   }
 
@@ -584,8 +709,8 @@
   function addNodeAtCenter(shape) {
     const c = centerWorld();
     const id = addNodeAt(shape, c.x - 75, c.y - 30, shape === 'decision' ? '判断？' : '新节点');
-    sel = { type: 'node', id: id };
-    markDirty(); draw();
+    selNodes = [id]; sel = { type: 'node', id: id };
+    snap(); markDirty(); draw();
     setTimeout(function () { editNode(id); }, 20);
   }
 
@@ -593,24 +718,102 @@
     const s = SHAPES[shape] || SHAPES.process;
     const n = { id: uid(), text: text, x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: shape, fill: '#ffffff' };
     doc.nodes.push(n);
-    snap();
     return n.id;
   }
 
+  // ---------- 树状生长 ----------
+  function primaryId() { return sel && sel.type === 'node' ? sel.id : (selNodes[0] || null); }
+
+  function kidsOf(id) {
+    const out = [];
+    doc.edges.forEach(function (e) {
+      if (e.from !== id || e.from === e.to) return;
+      const n = byId(e.to);
+      if (n && out.indexOf(n) < 0) out.push(n);
+    });
+    return out.sort(function (a, b) { return a.y - b.y; });
+  }
+
+  function parentOf(id) {
+    const e = doc.edges.find(function (x) { return x.to === id && x.from !== x.to; });
+    return e ? byId(e.from) : null;
+  }
+
+  function hasEdge(a, b) {
+    return doc.edges.some(function (e) {
+      return (e.from === a && e.to === b) || (e.from === b && e.to === a);
+    });
+  }
+
+  // 在 (x,y) 放一个 w*h 的框，向下避让已有节点
+  function freeY(x, y, w, h, ignore) {
+    let yy = y, guard = 0;
+    while (guard++ < 300 && doc.nodes.some(function (n) {
+      return n.id !== ignore && x < n.x + n.w + 10 && x + w > n.x - 10 && yy < n.y + n.h + 10 && yy + h > n.y - 10;
+    })) yy += 70;
+    return yy;
+  }
+
+  function addChild() {
+    const pid = primaryId();
+    if (!pid) { toast('请先选中一个节点'); return; }
+    const p = byId(pid); if (!p) return;
+    const kids = kidsOf(pid);
+    let y = p.y;
+    if (kids.length) {
+      let mb = -1e9;
+      kids.forEach(function (k) { mb = Math.max(mb, k.y + k.h); });
+      y = mb + 40;
+    }
+    const s = SHAPES.process;
+    const x = p.x + p.w + 90;
+    y = freeY(x, y, s.w, s.h, null);
+    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: '#ffffff' };
+    doc.nodes.push(n);
+    doc.edges.push({ id: uid(), from: pid, to: n.id, fs: 'r', ts: 'l' });
+    selNodes = [n.id]; sel = { type: 'node', id: n.id };
+    snap(); markDirty(); draw();
+    setTimeout(function () { editNode(n.id); }, 20);
+  }
+
+  function addSibling() {
+    const cid = primaryId();
+    if (!cid) { toast('请先选中一个节点'); return; }
+    const cur = byId(cid); if (!cur) return;
+    const par = parentOf(cid);
+    const s = SHAPES.process;
+    const x = cur.x;
+    const y = freeY(x, cur.y + cur.h + 70, s.w, s.h, cid);
+    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: '#ffffff' };
+    doc.nodes.push(n);
+    if (par && !hasEdge(par.id, n.id)) doc.edges.push({ id: uid(), from: par.id, to: n.id, fs: 'b', ts: 't' });
+    selNodes = [n.id]; sel = { type: 'node', id: n.id };
+    snap(); markDirty(); draw();
+    setTimeout(function () { editNode(n.id); }, 20);
+  }
+
   function applyColor(c) {
-    if (!sel || sel.type !== 'node') { toast('请先选中一个节点'); return; }
-    const n = byId(sel.id); if (!n) return;
-    n.fill = c; snap(); markDirty(); draw();
+    if (!selNodes.length) { toast('请先选中节点'); return; }
+    let changed = false;
+    selNodes.forEach(function (id) {
+      const n = byId(id);
+      if (n && n.fill !== c) { n.fill = c; changed = true; }
+    });
+    if (!changed) return;
+    snap(); markDirty(); draw();
   }
 
   function delSel() {
-    if (!sel) return;
-    if (sel.type === 'node') {
-      doc.nodes = doc.nodes.filter(function (n) { return n.id !== sel.id; });
-      doc.edges = doc.edges.filter(function (e) { return e.from !== sel.id && e.to !== sel.id; });
-    } else {
-      doc.edges = doc.edges.filter(function (e) { return e.id !== sel.id; });
+    if (selNodes.length) {
+      const ids = selNodes.slice();
+      doc.nodes = doc.nodes.filter(function (n) { return ids.indexOf(n.id) < 0; });
+      doc.edges = doc.edges.filter(function (e) { return ids.indexOf(e.from) < 0 && ids.indexOf(e.to) < 0; });
+      sel = null; selNodes = [];
+      snap(); markDirty(); draw();
+      return;
     }
+    if (!sel || sel.type !== 'edge') return;
+    doc.edges = doc.edges.filter(function (e) { return e.id !== sel.id; });
     sel = null; snap(); markDirty(); draw();
   }
 
@@ -672,6 +875,92 @@
     snap(); markDirty(); draw(); fit();
   }
 
+  // 水平树布局：深度决定 x，同级顺序决定 y，多根依次向下排列
+  function treeLayout() {
+    if (!doc || !doc.nodes.length) return;
+    const kids = {}, hasPar = {};
+    doc.nodes.forEach(function (n) { kids[n.id] = []; });
+    doc.edges.forEach(function (e) {
+      if (!kids[e.from] || e.from === e.to) return;
+      if (kids[e.from].indexOf(e.to) < 0) kids[e.from].push(e.to);
+      hasPar[e.to] = true;
+    });
+    Object.keys(kids).forEach(function (k) {
+      kids[k].sort(function (a, b) {
+        const na = byId(a), nb = byId(b);
+        return (na.y - nb.y) || (na.x - nb.x);
+      });
+    });
+    const depth = {}, placed = {}, posY = {};
+    function dfs(id, d) {
+      if (depth[id] !== undefined) return;
+      depth[id] = d;
+      kids[id].forEach(function (c) { dfs(c, d + 1); });
+    }
+    doc.nodes.forEach(function (n) { if (!hasPar[n.id]) dfs(n.id, 0); });
+    doc.nodes.forEach(function (n) { if (depth[n.id] === undefined) dfs(n.id, 0); });
+
+    const gapX = 90, gapY = 40;
+    const maxW = {};
+    doc.nodes.forEach(function (n) {
+      const d = depth[n.id] || 0;
+      maxW[d] = Math.max(maxW[d] || 0, n.w);
+    });
+    const colX = {};
+    let acc = 120;
+    Object.keys(maxW).map(Number).sort(function (a, b) { return a - b; }).forEach(function (d) {
+      colX[d] = acc;
+      acc += maxW[d] + gapX;
+    });
+
+    let cursor = 90;
+    const span = {};
+    function place(id) {
+      if (placed[id]) return span[id];
+      placed[id] = true;
+      const n = byId(id), h = n ? n.h : 58;
+      const cs = kids[id].filter(function (c) { return !placed[c]; });
+      if (!cs.length) {
+        posY[id] = cursor;
+        span[id] = { top: cursor, bot: cursor + h };
+        cursor += h + gapY;
+      } else {
+        let top = 1e9, bot = -1e9;
+        cs.forEach(function (c) {
+          const sp = place(c);
+          if (sp) { top = Math.min(top, sp.top); bot = Math.max(bot, sp.bot); }
+        });
+        if (top === 1e9) {
+          posY[id] = cursor;
+          span[id] = { top: cursor, bot: cursor + h };
+          cursor += h + gapY;
+        } else {
+          posY[id] = (top + bot) / 2 - h / 2;
+          span[id] = { top: Math.min(top, posY[id]), bot: Math.max(bot, posY[id] + h) };
+        }
+      }
+      return span[id];
+    }
+    doc.nodes.forEach(function (n) { if ((depth[n.id] || 0) === 0) place(n.id); });
+    doc.nodes.forEach(function (n) { if (!placed[n.id]) place(n.id); });
+
+    let minY = 1e9;
+    doc.nodes.forEach(function (n) { if (posY[n.id] !== undefined) minY = Math.min(minY, posY[n.id]); });
+    const shift = minY === 1e9 ? 0 : 90 - minY;
+    doc.nodes.forEach(function (n) {
+      if (posY[n.id] === undefined) return;
+      n.x = Math.round(colX[depth[n.id] || 0] / SNAP) * SNAP;
+      n.y = Math.round((posY[n.id] + shift) / SNAP) * SNAP;
+    });
+    doc.edges.forEach(function (e) {
+      const df = depth[e.from], dt = depth[e.to];
+      if (df === undefined || dt === undefined) return;
+      if (dt > df) { e.fs = 'r'; e.ts = 'l'; }
+      else if (dt < df) { e.fs = 'l'; e.ts = 'r'; }
+    });
+    snap(); markDirty(); draw(); fit();
+  }
+
   // ---------- 历史 ----------
   // 每次变更“完成后”记录一次快照，保证最后一步也能被撤销/重做回终态
   function snap(force) {
@@ -697,7 +986,7 @@
     const v = { zoom: zoom, px: px, py: py };
     try { doc = JSON.parse(hist[hIdx]); } catch (e) { return; }
     doc.view = v;
-    sel = null; markDirty(); draw();
+    sel = null; selNodes = []; markDirty(); draw();
   }
 
   function commitView() { markDirty(); }
@@ -777,7 +1066,7 @@
       b.onmouseleave = function () { b.style.background = 'transparent'; };
       b.onclick = function () {
         doc = DEMOS[it[0]]();
-        sel = null; m.remove(); snap(); markDirty(); draw(); fit();
+        sel = null; selNodes = []; m.remove(); snap(); markDirty(); draw(); fit();
         toast('已载入示例：' + it[1]);
       };
       m.appendChild(b);
