@@ -91,6 +91,7 @@
     try { o = JSON.parse(text); } catch (e) { o = null; }
     if (!o || o.mode !== 'flow') return false;
     doc = normDoc(o);
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     const v = doc.view || {};
     zoom = Math.min(3, Math.max(0.25, num(v.zoom, 1)));
     px = num(v.px, 0); py = num(v.py, 0);
@@ -106,6 +107,8 @@
   function reset() {
     active = false; doc = null; sel = null; selNodes = []; drag = null; connect = null;
     spaceDown = false;
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    closeExportMenu();
     if (marquee) { marquee.remove(); marquee = null; }
     if (closeEditor) closeEditor(false);
     if (tempPath) { tempPath.remove(); tempPath = null; }
@@ -182,9 +185,10 @@
       '<button data-act="reset" title="回到 100%">1:1</button></span>' +
       '<span class="ft-group"><button data-act="undo" title="撤销">↶</button><button data-act="redo" title="重做">↷</button>' +
       '<button data-act="del" title="删除选中（Delete）">🗑</button></span>' +
-      '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button></span>' +
+      '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button>' +
+      '<button data-act="export" title="导出为 PNG 图片 / SVG 矢量图（不含网格与选中效果）">⬇ 导出</button></span>' +
       '<span id="flow-selinfo"></span>' +
-      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级</span>' +
+      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级 · 方向键微调(Shift 1px) · 导出 PNG/SVG</span>' +
       '</div>' +
       '<svg id="flow-canvas"><defs>' +
       '<pattern id="flowGrid" width="20" height="20" patternUnits="userSpaceOnUse">' +
@@ -219,6 +223,7 @@
       else if (act === 'child') addChild();
       else if (act === 'sib') addSibling();
       else if (act === 'demo') showDemoMenu(b);
+      else if (act === 'export') showExportMenu(b);
     });
 
     svg.addEventListener('wheel', function (e) {
@@ -254,6 +259,15 @@
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); e.stopImmediatePropagation(); undo(); return; }
       if (ctrl && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); e.stopImmediatePropagation(); redo(); return; }
+      if (e.key.indexOf('Arrow') === 0 && selNodes.length) {
+        const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (dir) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          const step = e.shiftKey ? 1 : 10;
+          nudge(dir[0] * step, dir[1] * step);
+          return;
+        }
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); e.stopImmediatePropagation(); delSel(); return; }
       if (e.key === 'Tab' && selNodes.length && tag !== 'BUTTON' && tag !== 'SELECT') {
         e.preventDefault(); e.stopImmediatePropagation(); addChild(); return;
@@ -261,7 +275,10 @@
       if (e.key === 'Enter' && selNodes.length && tag !== 'BUTTON' && tag !== 'SELECT') {
         e.preventDefault(); e.stopImmediatePropagation(); addSibling(); return;
       }
-      if (e.key === 'Escape') { sel = null; selNodes = []; draw(); e.stopImmediatePropagation(); return; }
+      if (e.key === 'Escape') {
+        if (exportMenu) { closeExportMenu(); e.stopImmediatePropagation(); return; }
+        sel = null; selNodes = []; draw(); e.stopImmediatePropagation(); return;
+      }
       if (e.key === '=' || e.key === '+') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1.2); return; }
       if (e.key === '-') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1 / 1.2); return; }
       if (e.key === '0') { e.preventDefault(); e.stopImmediatePropagation(); fit(); return; }
@@ -296,29 +313,35 @@
     world.appendChild(grid);
 
     doc.edges.forEach(function (ed) {
-      const a = byId(ed.from), b = byId(ed.to);
-      if (!a || !b) return;
-      const g = document.createElementNS(NS, 'g');
-      g.setAttribute('data-edge', ed.id);
-      g.setAttribute('class', 'flow-edge' + (sel && sel.type === 'edge' && sel.id === ed.id ? ' sel' : ''));
-      const p = document.createElementNS(NS, 'path');
-      p.setAttribute('d', edgePath(a, b, ed.fs || 'r', ed.ts || 'l'));
-      p.setAttribute('class', 'flow-edge-line');
-      p.setAttribute('marker-end', 'url(#flowArrow)');
-      g.appendChild(p);
-      if (ed.label) {
-        const t = document.createElementNS(NS, 'text');
-        const mid = edgeMid(a, b, ed.fs || 'r', ed.ts || 'l');
-        t.setAttribute('x', mid.x); t.setAttribute('y', mid.y - 4);
-        t.setAttribute('class', 'flow-edge-label');
-        t.textContent = ed.label;
-        g.appendChild(t);
-      }
-      world.appendChild(g);
+      const g = edgeEl(ed);
+      if (g) world.appendChild(g);
     });
 
     doc.nodes.forEach(function (n) { world.appendChild(nodeEl(n)); });
     updateSelInfo();
+  }
+
+  // plain=true 时用于导出：不带选中样式
+  function edgeEl(ed, plain) {
+    const a = byId(ed.from), b = byId(ed.to);
+    if (!a || !b) return null;
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('data-edge', ed.id);
+    g.setAttribute('class', 'flow-edge' + (!plain && sel && sel.type === 'edge' && sel.id === ed.id ? ' sel' : ''));
+    const p = document.createElementNS(NS, 'path');
+    p.setAttribute('d', edgePath(a, b, ed.fs || 'r', ed.ts || 'l'));
+    p.setAttribute('class', 'flow-edge-line');
+    p.setAttribute('marker-end', 'url(#flowArrow)');
+    g.appendChild(p);
+    if (ed.label) {
+      const t = document.createElementNS(NS, 'text');
+      const mid = edgeMid(a, b, ed.fs || 'r', ed.ts || 'l');
+      t.setAttribute('x', mid.x); t.setAttribute('y', mid.y - 4);
+      t.setAttribute('class', 'flow-edge-label');
+      t.textContent = ed.label;
+      g.appendChild(t);
+    }
+    return g;
   }
 
   function updateSelInfo() {
@@ -342,6 +365,11 @@
     g.appendChild(sh);
 
     const tb = textArea(n);
+    if (wrapLines(n.text || '', tb.maxW).length > tb.maxLines) {
+      const ti = document.createElementNS(NS, 'title');
+      ti.textContent = n.text || '';
+      g.appendChild(ti);
+    }
     const lines = wrap(n.text || '', tb.maxW, tb.maxLines);
     const lh = 16;
     const startY = n.h / 2 - (lines.length - 1) * lh / 2 + 4;
@@ -427,7 +455,7 @@
     return { x: A.x, y: (A.y + B.y) / 2 };
   }
 
-  function wrap(text, maxW, maxLines) {
+  function wrapLines(text, maxW) {
     const out = [];
     String(text || '').split('\n').forEach(function (para) {
       let line = '', w = 0;
@@ -438,6 +466,11 @@
       }
       out.push(line);
     });
+    return out;
+  }
+
+  function wrap(text, maxW, maxLines) {
+    const out = wrapLines(text, maxW);
     if (out.length <= maxLines) return out;
     const kept = out.slice(0, maxLines);
     kept[maxLines - 1] = kept[maxLines - 1].replace(/.$/, '…');
@@ -768,7 +801,7 @@
     const s = SHAPES.process;
     const x = p.x + p.w + 90;
     y = freeY(x, y, s.w, s.h, null);
-    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: '#ffffff' };
+    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: p.fill || '#ffffff' };
     doc.nodes.push(n);
     doc.edges.push({ id: uid(), from: pid, to: n.id, fs: 'r', ts: 'l' });
     selNodes = [n.id]; sel = { type: 'node', id: n.id };
@@ -784,7 +817,8 @@
     const s = SHAPES.process;
     const x = cur.x;
     const y = freeY(x, cur.y + cur.h + 70, s.w, s.h, cid);
-    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: '#ffffff' };
+    const inherit = (par ? par.fill : cur.fill) || '#ffffff';
+    const n = { id: uid(), text: '新节点', x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: 'process', fill: inherit };
     doc.nodes.push(n);
     if (par && !hasEdge(par.id, n.id)) doc.edges.push({ id: uid(), from: par.id, to: n.id, fs: 'b', ts: 't' });
     selNodes = [n.id]; sel = { type: 'node', id: n.id };
@@ -961,6 +995,25 @@
     snap(); markDirty(); draw(); fit();
   }
 
+  // 方向键微调：连续按键 300ms 内只记一条历史
+  let nudgeTimer = null;
+  function nudge(dx, dy) {
+    let moved = false;
+    selNodes.forEach(function (id) {
+      const n = byId(id);
+      if (n) { n.x += dx; n.y += dy; moved = true; }
+    });
+    if (!moved) return;
+    draw();
+    if (nudgeTimer) clearTimeout(nudgeTimer);
+    nudgeTimer = setTimeout(function () { nudgeTimer = null; snap(); markDirty(); }, 300);
+  }
+  function flushNudge() {
+    if (!nudgeTimer) return;
+    clearTimeout(nudgeTimer); nudgeTimer = null;
+    snap(); markDirty();
+  }
+
   // ---------- 历史 ----------
   // 每次变更“完成后”记录一次快照，保证最后一步也能被撤销/重做回终态
   function snap(force) {
@@ -973,11 +1026,13 @@
     hIdx = hist.length - 1;
   }
   function undo() {
+    flushNudge();
     if (hIdx <= 0) return;
     hIdx--;
     applyHist();
   }
   function redo() {
+    flushNudge();
     if (hIdx >= hist.length - 1) return;
     hIdx++;
     applyHist();
@@ -1073,6 +1128,162 @@
     });
     btn.parentNode.style.position = 'relative';
     btn.parentNode.appendChild(m);
+  }
+
+  // ---------- 导出 PNG / SVG ----------
+  const EXPORT_CSS = '.flow-shape{stroke:#93a1b5;stroke-width:1.4}' +
+    '.flow-text{font-size:13px;fill:#2b3445;font-family:"Microsoft YaHei","PingFang SC",sans-serif}' +
+    '.flow-edge-line{fill:none;stroke:#7a8699;stroke-width:1.8}' +
+    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}';
+
+  let exportMenu = null, exportOutside = null;
+
+  function closeExportMenu() {
+    if (exportMenu) { exportMenu.remove(); exportMenu = null; }
+    if (exportOutside) { document.removeEventListener('pointerdown', exportOutside, true); exportOutside = null; }
+  }
+
+  function showExportMenu(btn) {
+    if (exportMenu) { closeExportMenu(); return; }
+    const m = document.createElement('div');
+    m.id = 'flow-export-menu';
+    m.style.cssText = 'position:absolute;top:34px;left:0;background:#fff;border:1px solid #d5dbe5;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.14);padding:4px;z-index:20;min-width:130px';
+    [['png', '导出 PNG'], ['svg', '导出 SVG']].forEach(function (it) {
+      const b = document.createElement('div');
+      b.textContent = it[1];
+      b.setAttribute('data-export', it[0]);
+      b.style.cssText = 'padding:6px 10px;font-size:12px;border-radius:5px;cursor:pointer;color:#333';
+      b.onmouseenter = function () { b.style.background = '#eef4fd'; };
+      b.onmouseleave = function () { b.style.background = 'transparent'; };
+      b.onclick = function () {
+        closeExportMenu();
+        if (it[0] === 'png') exportPNGFile(); else exportSVGFile();
+      };
+      m.appendChild(b);
+    });
+    btn.parentNode.style.position = 'relative';
+    btn.parentNode.appendChild(m);
+    exportMenu = m;
+    exportOutside = function (e) {
+      if (m.contains(e.target) || btn.contains(e.target)) return;
+      closeExportMenu();
+    };
+    setTimeout(function () { if (exportOutside) document.addEventListener('pointerdown', exportOutside, true); }, 0);
+  }
+
+  // 所有节点的包围盒 + 内边距
+  function contentBounds(pad) {
+    let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
+    doc.nodes.forEach(function (n) {
+      x1 = Math.min(x1, n.x); y1 = Math.min(y1, n.y);
+      x2 = Math.max(x2, n.x + n.w); y2 = Math.max(y2, n.y + n.h);
+    });
+    if (x1 === 1e9) { x1 = 0; y1 = 0; x2 = 360; y2 = 240; }
+    return {
+      x: Math.round(x1 - pad), y: Math.round(y1 - pad),
+      w: Math.max(1, Math.round(x2 - x1 + pad * 2)),
+      h: Math.max(1, Math.round(y2 - y1 + pad * 2))
+    };
+  }
+
+  // 导出用节点：去掉端口圆点与选中类
+  function exportNodeEl(n) {
+    const g = nodeEl(n);
+    g.querySelectorAll('[data-port]').forEach(function (c) { c.remove(); });
+    g.setAttribute('class', 'flow-node');
+    g.removeAttribute('data-node');
+    return g;
+  }
+
+  function buildExportSVG() {
+    if (!doc || !doc.nodes.length) return null;
+    const b = contentBounds(40);
+    const out = document.createElementNS(NS, 'svg');
+    out.setAttribute('xmlns', NS);
+    out.setAttribute('version', '1.1');
+    out.setAttribute('width', b.w);
+    out.setAttribute('height', b.h);
+    out.setAttribute('viewBox', b.x + ' ' + b.y + ' ' + b.w + ' ' + b.h);
+    out.setAttribute('font-family', 'Microsoft YaHei');
+    const defs = document.createElementNS(NS, 'defs');
+    const mk = svg.querySelector('#flowArrow');
+    if (mk) defs.appendChild(mk.cloneNode(true));
+    out.appendChild(defs);
+    const st = document.createElementNS(NS, 'style');
+    st.textContent = EXPORT_CSS;
+    out.appendChild(st);
+    const bg = document.createElementNS(NS, 'rect');
+    bg.setAttribute('x', b.x); bg.setAttribute('y', b.y);
+    bg.setAttribute('width', b.w); bg.setAttribute('height', b.h);
+    bg.setAttribute('fill', '#ffffff');
+    out.appendChild(bg);
+    const g = document.createElementNS(NS, 'g');
+    doc.edges.forEach(function (ed) { const el = edgeEl(ed, true); if (el) g.appendChild(el); });
+    doc.nodes.forEach(function (n) { g.appendChild(exportNodeEl(n)); });
+    out.appendChild(g);
+    return { text: new XMLSerializer().serializeToString(out), w: b.w, h: b.h };
+  }
+
+  function fileBase() {
+    const raw = (doc && doc.name ? String(doc.name) : '').replace(/\.(txt|json|svg|png)$/i, '').trim();
+    return (raw || '流程图').replace(/[\\/:*?"<>|]/g, '_');
+  }
+
+  function downloadBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+  }
+
+  function dataURLToBlob(dataUrl) {
+    const i = dataUrl.indexOf(',');
+    const bin = atob(dataUrl.slice(i + 1));
+    const arr = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+    return new Blob([arr], { type: 'image/png' });
+  }
+
+  function exportSVGFile() {
+    const r = buildExportSVG();
+    if (!r) { toast('当前流程图没有内容可导出'); return; }
+    downloadBlob(new Blob([r.text], { type: 'image/svg+xml;charset=utf-8' }), fileBase() + '.svg');
+    toast('已导出 SVG');
+  }
+
+  function exportPNGFile() {
+    const r = buildExportSVG();
+    if (!r) { toast('当前流程图没有内容可导出'); return; }
+    const src = URL.createObjectURL(new Blob([r.text], { type: 'image/svg+xml;charset=utf-8' }));
+    const img = new Image();
+    img.onload = function () {
+      try {
+        const scale = 2;
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(r.w * scale));
+        cv.height = Math.max(1, Math.round(r.h * scale));
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        const dataUrl = cv.toDataURL('image/png');
+        cv.width = 0; cv.height = 0;
+        downloadBlob(dataURLToBlob(dataUrl), fileBase() + '.png');
+        toast('已导出 PNG');
+      } catch (err) {
+        toast('导出失败：' + ((err && err.message) || err));
+      }
+      URL.revokeObjectURL(src);
+    };
+    img.onerror = function () {
+      URL.revokeObjectURL(src);
+      toast('导出失败：图片渲染出错');
+    };
+    img.src = src;
   }
 
   // ---------- 对外 ----------
