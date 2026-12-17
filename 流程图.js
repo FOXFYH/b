@@ -1,0 +1,752 @@
+/* 流程图编辑器（思维导图网页版的并行模式）
+ * 与思维导图共用文件/同步/存储：文件内容是一段 {"mode":"flow",...} 的 JSON 文本。
+ * 本文件只提供 FlowEditor 对象，不改动思维导图任何函数。
+ */
+(function () {
+  'use strict';
+  const NS = 'http://www.w3.org/2000/svg';
+  const GRID = 10;
+  const SNAP = 10;
+
+  let doc = null;
+  let active = false;
+  let sel = null;
+  let hist = [], hIdx = -1;
+  let zoom = 1, px = 0, py = 0;
+  let layer = null, svg = null, world = null, toolbar = null;
+  let drag = null, connect = null, tempPath = null;
+  let editing = false;
+  let needFit = false;
+  let bound = false;
+
+  const COLORS = ['#ffffff', '#e8f0fe', '#e6f7ef', '#fff7e6', '#fdecea', '#f3e8fd', '#e8f7fb', '#f5f5f5'];
+  const SHAPES = {
+    process: { w: 150, h: 58, label: '▭ 处理' },
+    decision: { w: 150, h: 86, label: '◇ 判断' },
+    term: { w: 130, h: 48, label: '⬭ 起止' },
+    circle: { w: 96, h: 96, label: '○ 节点' }
+  };
+
+  // ---------- 对外：内容判定 ----------
+  function isFlowJSON(t) {
+    if (typeof t !== 'string') return false;
+    const s = t.trim();
+    if (s.charAt(0) !== '{') return false;
+    try { const o = JSON.parse(s); return !!(o && o.mode === 'flow' && Array.isArray(o.nodes)); }
+    catch (e) { return false; }
+  }
+
+  function newDoc(name) {
+    const d = {
+      mode: 'flow', v: 1, name: name || '未命名流程图', nodes: [], edges: [],
+      view: { zoom: 1, px: 0, py: 0 }
+    };
+    addNodeTo(d, 'start', '开始', 120, 120, 'term', '#e6f7ef');
+    addNodeTo(d, 'p1', '第一步：具体做什么', 120, 260, 'process', '#e8f0fe');
+    addNodeTo(d, 'end', '结束', 120, 400, 'term', '#fdecea');
+    d.edges.push({ id: uid(), from: 'start', to: 'p1', fs: 'b', ts: 't' });
+    d.edges.push({ id: uid(), from: 'p1', to: 'end', fs: 'b', ts: 't' });
+    return d;
+  }
+
+  function addNodeTo(d, id, text, x, y, shape, fill) {
+    const s = SHAPES[shape] || SHAPES.process;
+    d.nodes.push({ id: id, text: text, x: x, y: y, w: s.w, h: s.h, shape: shape, fill: fill || '#ffffff' });
+  }
+
+  function uid() { return 'n' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3); }
+
+  // ---------- 载入 / 退出 ----------
+  function load(text) {
+    let o = null;
+    try { o = JSON.parse(text); } catch (e) { o = null; }
+    if (!o || o.mode !== 'flow') return false;
+    doc = o;
+    doc.nodes = doc.nodes || []; doc.edges = doc.edges || [];
+    const v = doc.view || {};
+    zoom = v.zoom || 1; px = v.px || 0; py = v.py || 0;
+    active = true; sel = null; hist = []; hIdx = -1; needFit = true;
+    ensureLayer();
+    layer.style.display = 'block';
+    const c = document.getElementById('canvas');
+    if (c) c.style.display = 'none';
+    pushHist(true);
+    return true;
+  }
+
+  function reset() {
+    active = false; doc = null; sel = null; drag = null; connect = null;
+    if (layer) layer.style.display = 'none';
+    const c = document.getElementById('canvas');
+    if (c) c.style.display = '';
+    const ed = document.getElementById('flow-inline');
+    if (ed) ed.remove();
+  }
+
+  function serialize() {
+    if (!doc) return '';
+    doc.view = { zoom: zoom, px: px, py: py };
+    return JSON.stringify(doc);
+  }
+
+  function placeholderRoot() {
+    return { id: '__flow_root__', text: '', children: [], parent: null, x: 0, y: 0, width: 0, height: 0, subtreeH: 0, collapsed: false, _branchColor: null };
+  }
+
+  // ---------- 构建界面 ----------
+  const CSS = '#flow-layer{position:absolute;top:0;left:0;right:0;bottom:0;display:none;background:#fbfcfe;z-index:6;overflow:hidden}' +
+    '#flow-canvas{width:100%;height:100%;display:block}' +
+    '#flow-toolbar{position:absolute;top:8px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;' +
+    'background:rgba(255,255,255,.96);border:1px solid #dde3ec;border-radius:8px;padding:5px 8px;box-shadow:0 2px 8px rgba(0,0,0,.06);font-size:12px;z-index:10}' +
+    '.ft-group{display:flex;gap:4px;align-items:center;padding-right:8px;border-right:1px solid #e6eaf1}' +
+    '.ft-hint{color:#98a2b3;font-size:11px}' +
+    '#flow-toolbar button{font:inherit;padding:3px 8px;border:1px solid #d5dbe5;background:#fff;border-radius:5px;cursor:pointer;color:#333}' +
+    '#flow-toolbar button:hover{background:#eef4fd;border-color:#4a90d9}' +
+    '#flow-colors i{display:inline-block;width:16px;height:16px;border-radius:4px;border:1px solid #c9d2e0;cursor:pointer}' +
+    '.flow-node{cursor:move}.flow-shape{stroke:#93a1b5;stroke-width:1.4}' +
+    '.flow-node.sel .flow-shape{stroke:#4a90d9;stroke-width:2.2}' +
+    '.flow-text{font-size:13px;fill:#2b3445;font-family:"Microsoft YaHei","PingFang SC",sans-serif;pointer-events:none;user-select:none}' +
+    '.flow-port{fill:#fff;stroke:#4a90d9;stroke-width:1.5;opacity:0;transition:opacity .12s;cursor:crosshair}' +
+    '.flow-node:hover .flow-port,.flow-node.sel .flow-port{opacity:1}' +
+    '.flow-edge{cursor:pointer}.flow-edge-line{fill:none;stroke:#7a8699;stroke-width:1.8}' +
+    '.flow-edge-line.temp{stroke:#4a90d9;stroke-dasharray:4 3}' +
+    '.flow-edge.sel .flow-edge-line{stroke:#4a90d9;stroke-width:2.4}' +
+    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fbfcfe;stroke-width:3px;stroke-linejoin:round}';
+
+  function injectCSS() {
+    if (document.getElementById('flow-style')) return;
+    const st = document.createElement('style');
+    st.id = 'flow-style';
+    st.textContent = CSS;
+    document.head.appendChild(st);
+  }
+
+  function ensureLayer() {
+    if (layer) return;
+    const vp = document.getElementById('viewport');
+    if (!vp) return;
+    injectCSS();
+    layer = document.createElement('div');
+    layer.id = 'flow-layer';
+    layer.innerHTML =
+      '<div id="flow-toolbar">' +
+      '<span class="ft-group">' + Object.keys(SHAPES).map(function (k) {
+        return '<button data-add="' + k + '" title="新增' + SHAPES[k].label.replace(/^[^\s]+\s/, '') + '节点">' + SHAPES[k].label + '</button>';
+      }).join('') + '</span>' +
+      '<span class="ft-group" id="flow-colors">' + COLORS.map(function (c) {
+        return '<i data-color="' + c + '" style="background:' + c + '"></i>';
+      }).join('') + '</span>' +
+      '<span class="ft-group"><button data-act="layout" title="自动整理成上下分层">⇅ 整理</button>' +
+      '<button data-act="fit" title="适应窗口">⤢ 适应</button>' +
+      '<button data-act="reset" title="回到 100%">1:1</button></span>' +
+      '<span class="ft-group"><button data-act="undo" title="撤销">↶</button><button data-act="redo" title="重做">↷</button>' +
+      '<button data-act="del" title="删除选中（Delete）">🗑</button></span>' +
+      '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button></span>' +
+      '<span class="ft-hint">双击节点改名 · 从节点四边圆点拖出连线 · 空白处拖动平移 · 滚轮缩放</span>' +
+      '</div>' +
+      '<svg id="flow-canvas"><defs>' +
+      '<pattern id="flowGrid" width="20" height="20" patternUnits="userSpaceOnUse">' +
+      '<circle cx="1" cy="1" r="1" fill="#d8dee9"></circle></pattern>' +
+      '<marker id="flowArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+      '<path d="M0,0 L10,5 L0,10 z" fill="#7a8699"></path></marker>' +
+      '</defs><g id="flow-world"></g></svg>';
+    vp.appendChild(layer);
+    svg = layer.querySelector('#flow-canvas');
+    world = layer.querySelector('#flow-world');
+    toolbar = layer.querySelector('#flow-toolbar');
+    bindEvents();
+  }
+
+  function bindEvents() {
+    if (bound) return; bound = true;
+    toolbar.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+    toolbar.addEventListener('click', function (e) {
+      const b = e.target.closest('button'); if (!b) return;
+      const add = b.getAttribute('data-add');
+      if (add) { addNodeAtCenter(add); return; }
+      const c = e.target.closest('[data-color]');
+      if (c) { applyColor(c.getAttribute('data-color')); return; }
+      const act = b.getAttribute('data-act');
+      if (act === 'fit') fit();
+      else if (act === 'reset') { zoom = 1; px = 0; py = 0; draw(); commitView(); }
+      else if (act === 'undo') undo();
+      else if (act === 'redo') redo();
+      else if (act === 'del') delSel();
+      else if (act === 'layout') autoLayout();
+      else if (act === 'demo') showDemoMenu(b);
+    });
+
+    svg.addEventListener('wheel', function (e) {
+      if (!active) return;
+      e.preventDefault();
+      const r = svg.getBoundingClientRect();
+      const mx = e.clientX - r.left, my = e.clientY - r.top;
+      const k = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const nz = Math.min(3, Math.max(0.25, zoom * k));
+      px = mx - (mx - px) * (nz / zoom);
+      py = my - (my - py) * (nz / zoom);
+      zoom = nz;
+      draw();
+      commitView();
+    }, { passive: false });
+
+    svg.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    svg.addEventListener('dblclick', onDbl);
+
+    document.addEventListener('keydown', function (e) {
+      if (!active || editing) return;
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable) return;
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); e.stopImmediatePropagation(); undo(); return; }
+      if (ctrl && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); e.stopImmediatePropagation(); redo(); return; }
+      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); e.stopImmediatePropagation(); delSel(); return; }
+      if (e.key === 'Escape') { sel = null; draw(); e.stopImmediatePropagation(); return; }
+      if (e.key === '=' || e.key === '+') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1.2); return; }
+      if (e.key === '-') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1 / 1.2); return; }
+      if (e.key === '0') { e.preventDefault(); e.stopImmediatePropagation(); fit(); return; }
+    }, true);
+  }
+
+  // ---------- 坐标 ----------
+  function toWorld(clientX, clientY) {
+    const r = svg.getBoundingClientRect();
+    return { x: (clientX - r.left - px) / zoom, y: (clientY - r.top - py) / zoom };
+  }
+  function centerWorld() {
+    const r = svg.getBoundingClientRect();
+    return { x: (r.width / 2 - px) / zoom, y: (r.height / 2 - py) / zoom };
+  }
+
+  // ---------- 绘制 ----------
+  function draw() {
+    if (!active || !doc) return;
+    world.setAttribute('transform', 'translate(' + px + ',' + py + ') scale(' + zoom + ')');
+    world.innerHTML = '';
+    const grid = document.createElementNS(NS, 'rect');
+    grid.setAttribute('x', '-20000'); grid.setAttribute('y', '-20000');
+    grid.setAttribute('width', '40000'); grid.setAttribute('height', '40000');
+    grid.setAttribute('fill', 'url(#flowGrid)');
+    grid.setAttribute('data-bg', '1');
+    world.appendChild(grid);
+
+    doc.edges.forEach(function (ed) {
+      const a = byId(ed.from), b = byId(ed.to);
+      if (!a || !b) return;
+      const g = document.createElementNS(NS, 'g');
+      g.setAttribute('data-edge', ed.id);
+      g.setAttribute('class', 'flow-edge' + (sel && sel.type === 'edge' && sel.id === ed.id ? ' sel' : ''));
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', edgePath(a, b, ed.fs || 'r', ed.ts || 'l'));
+      p.setAttribute('class', 'flow-edge-line');
+      p.setAttribute('marker-end', 'url(#flowArrow)');
+      g.appendChild(p);
+      if (ed.label) {
+        const t = document.createElementNS(NS, 'text');
+        const mid = edgeMid(a, b, ed.fs || 'r', ed.ts || 'l');
+        t.setAttribute('x', mid.x); t.setAttribute('y', mid.y - 4);
+        t.setAttribute('class', 'flow-edge-label');
+        t.textContent = ed.label;
+        g.appendChild(t);
+      }
+      world.appendChild(g);
+    });
+
+    doc.nodes.forEach(function (n) { world.appendChild(nodeEl(n)); });
+  }
+
+  function byId(id) { return doc.nodes.find(function (n) { return n.id === id; }); }
+
+  function nodeEl(n) {
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('data-node', n.id);
+    g.setAttribute('transform', 'translate(' + n.x + ',' + n.y + ')');
+    g.setAttribute('class', 'flow-node' + (sel && sel.type === 'node' && sel.id === n.id ? ' sel' : ''));
+
+    const sh = document.createElementNS(NS, 'path');
+    sh.setAttribute('d', shapePath(n));
+    sh.setAttribute('fill', n.fill || '#fff');
+    sh.setAttribute('class', 'flow-shape');
+    g.appendChild(sh);
+
+    const lines = wrap(n.text || '', n.w - 18, n.shape === 'circle' ? n.w - 34 : n.w - 18);
+    const lh = 16;
+    const startY = n.h / 2 - (lines.length - 1) * lh / 2 + 4;
+    lines.forEach(function (ln, i) {
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', n.w / 2); t.setAttribute('y', startY + i * lh);
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('class', 'flow-text');
+      t.textContent = ln;
+      g.appendChild(t);
+    });
+
+    ['t', 'r', 'b', 'l'].forEach(function (side) {
+      const a = anchor(n, side);
+      const c = document.createElementNS(NS, 'circle');
+      c.setAttribute('cx', a.x - n.x); c.setAttribute('cy', a.y - n.y); c.setAttribute('r', 4.5);
+      c.setAttribute('class', 'flow-port'); c.setAttribute('data-port', side);
+      g.appendChild(c);
+    });
+    return g;
+  }
+
+  function shapePath(n) {
+    const w = n.w, h = n.h, r = 10;
+    if (n.shape === 'decision') return 'M' + (w / 2) + ',0 L' + w + ',' + (h / 2) + ' L' + (w / 2) + ',' + h + ' L0,' + (h / 2) + ' Z';
+    if (n.shape === 'circle') return 'M' + (w / 2) + ',0 A' + (w / 2) + ',' + (h / 2) + ' 0 1,0 ' + (w / 2 + 0.01) + ',0 Z';
+    if (n.shape === 'term') { const rr = h / 2; return roundRect(0, 0, w, h, rr); }
+    return roundRect(0, 0, w, h, r);
+  }
+  function roundRect(x, y, w, h, r) {
+    return 'M' + (x + r) + ',' + y + ' H' + (x + w - r) + ' Q' + (x + w) + ',' + y + ' ' + (x + w) + ',' + (y + r) +
+      ' V' + (y + h - r) + ' Q' + (x + w) + ',' + (y + h) + ' ' + (x + w - r) + ',' + (y + h) +
+      ' H' + (x + r) + ' Q' + x + ',' + (y + h) + ' ' + x + ',' + (y + h - r) +
+      ' V' + (y + r) + ' Q' + x + ',' + y + ' ' + (x + r) + ',' + y + ' Z';
+  }
+
+  function anchor(n, side) {
+    const cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+    if (side === 'r') return { x: n.x + n.w, y: cy };
+    if (side === 'l') return { x: n.x, y: cy };
+    if (side === 't') return { x: cx, y: n.y };
+    return { x: cx, y: n.y + n.h };
+  }
+
+  function edgePath(a, b, fs, ts) {
+    const A = anchor(a, fs), B = anchor(b, ts);
+    const horiz = function (s) { return s === 'l' || s === 'r'; };
+    if (horiz(fs) && horiz(ts)) {
+      let mx;
+      if (fs === 'r' && ts === 'l' && B.x < A.x) mx = Math.max(A.x, B.x) + 30;
+      else mx = (A.x + B.x) / 2;
+      return 'M' + A.x + ',' + A.y + ' L' + mx + ',' + A.y + ' L' + mx + ',' + B.y + ' L' + B.x + ',' + B.y;
+    }
+    if (!horiz(fs) && !horiz(ts)) {
+      let my;
+      if (fs === 'b' && ts === 't' && B.y < A.y) my = Math.max(A.y, B.y) + 30;
+      else my = (A.y + B.y) / 2;
+      return 'M' + A.x + ',' + A.y + ' L' + A.x + ',' + my + ' L' + B.x + ',' + my + ' L' + B.x + ',' + B.y;
+    }
+    if (horiz(fs)) return 'M' + A.x + ',' + A.y + ' L' + B.x + ',' + A.y + ' L' + B.x + ',' + B.y;
+    return 'M' + A.x + ',' + A.y + ' L' + A.x + ',' + B.y + ' L' + B.x + ',' + B.y;
+  }
+
+  function edgeMid(a, b, fs, ts) {
+    const A = anchor(a, fs), B = anchor(b, ts);
+    const horiz = function (s) { return s === 'l' || s === 'r'; };
+    if (horiz(fs) && horiz(ts)) {
+      let mx;
+      if (fs === 'r' && ts === 'l' && B.x < A.x) mx = Math.max(A.x, B.x) + 30; else mx = (A.x + B.x) / 2;
+      return { x: mx, y: (A.y + B.y) / 2 };
+    }
+    if (!horiz(fs) && !horiz(ts)) {
+      let my;
+      if (fs === 'b' && ts === 't' && B.y < A.y) my = Math.max(A.y, B.y) + 30; else my = (A.y + B.y) / 2;
+      return { x: (A.x + B.x) / 2, y: my };
+    }
+    if (horiz(fs)) return { x: (A.x + B.x) / 2, y: A.y };
+    return { x: A.x, y: (A.y + B.y) / 2 };
+  }
+
+  function wrap(text, maxW, fs) {
+    const out = [];
+    String(text || '').split('\n').forEach(function (para) {
+      let line = '', w = 0;
+      for (const ch of para) {
+        const cw = /[\u4e00-\u9fa5]/.test(ch) ? 13 : 7.2;
+        if (w + cw > maxW && line) { out.push(line); line = ch; w = cw; }
+        else { line += ch; w += cw; }
+      }
+      out.push(line);
+    });
+    return out.slice(0, 6);
+  }
+
+  // ---------- 交互 ----------
+  function onDown(e) {
+    if (!active) return;
+    if (e.button !== 0 && e.button !== 1) return;
+    const port = e.target.closest ? e.target.closest('[data-port]') : null;
+    const nodeG = e.target.closest ? e.target.closest('[data-node]') : null;
+    const edgeG = e.target.closest ? e.target.closest('[data-edge]') : null;
+
+    if (port && nodeG) {
+      const id = nodeG.getAttribute('data-node');
+      connect = { from: id, side: port.getAttribute('data-port') };
+      tempPath = document.createElementNS(NS, 'path');
+      tempPath.setAttribute('class', 'flow-edge-line temp');
+      tempPath.setAttribute('marker-end', 'url(#flowArrow)');
+      world.appendChild(tempPath);
+      sel = { type: 'node', id: id };
+      draw();
+      world.appendChild(tempPath);
+      svg.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      return;
+    }
+    if (nodeG) {
+      const id = nodeG.getAttribute('data-node');
+      sel = { type: 'node', id: id };
+      const n = byId(id);
+      const p0 = toWorld(e.clientX, e.clientY);
+      drag = { kind: 'node', id: id, dx: p0.x - n.x, dy: p0.y - n.y, moved: false };
+      draw();
+      e.preventDefault();
+      return;
+    }
+    if (edgeG) {
+      sel = { type: 'edge', id: edgeG.getAttribute('data-edge') };
+      draw();
+      e.preventDefault();
+      return;
+    }
+    sel = null;
+    drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py };
+    draw();
+    e.preventDefault();
+  }
+
+  function onMove(e) {
+    if (!active) return;
+    if (connect && tempPath) {
+      const n = byId(connect.from);
+      const p = toWorld(e.clientX, e.clientY);
+      const A = anchor(n, connect.side);
+      tempPath.setAttribute('d', 'M' + A.x + ',' + A.y + ' L' + p.x + ',' + p.y);
+      return;
+    }
+    if (!drag) return;
+    if (drag.kind === 'pan') {
+      px = drag.ox + (e.clientX - drag.sx);
+      py = drag.oy + (e.clientY - drag.sy);
+      draw();
+      return;
+    }
+    if (drag.kind === 'node') {
+      const n = byId(drag.id); if (!n) return;
+      const p = toWorld(e.clientX, e.clientY);
+      let nx = Math.round((p.x - drag.dx) / SNAP) * SNAP;
+      let ny = Math.round((p.y - drag.dy) / SNAP) * SNAP;
+      if (nx !== n.x || ny !== n.y) { n.x = nx; n.y = ny; drag.moved = true; draw(); }
+    }
+  }
+
+  function onUp(e) {
+    if (!active) return;
+    if (connect) {
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const tgt = el && el.closest ? el.closest('[data-node]') : null;
+      const from = connect.from;
+      if (tgt) {
+        const to = tgt.getAttribute('data-node');
+        if (to !== from && !doc.edges.some(function (x) { return x.from === from && x.to === to; })) {
+          pushHist();
+          doc.edges.push({ id: uid(), from: from, to: to, fs: connect.side, ts: opposite(connect.side) });
+          markDirty();
+        }
+      }
+      connect = null;
+      if (tempPath) { tempPath.remove(); tempPath = null; }
+      draw();
+      return;
+    }
+    if (drag && drag.kind === 'node' && drag.moved) { pushHist(); markDirty(); }
+    if (drag && drag.kind === 'pan') commitView();
+    drag = null;
+  }
+
+  function opposite(side) { return { t: 'b', b: 't', l: 'r', r: 'l' }[side] || 'l'; }
+
+  function onDbl(e) {
+    if (!active) return;
+    const nodeG = e.target.closest ? e.target.closest('[data-node]') : null;
+    if (nodeG) { editNode(nodeG.getAttribute('data-node')); return; }
+    const edgeG = e.target.closest ? e.target.closest('[data-edge]') : null;
+    if (edgeG) { editEdge(edgeG.getAttribute('data-edge')); return; }
+    const p = toWorld(e.clientX, e.clientY);
+    const id = addNodeAt('process', p.x, p.y, '新节点');
+    setTimeout(function () { editNode(id); }, 30);
+  }
+
+  function editNode(id) {
+    const n = byId(id); if (!n) return;
+    openInline(n, function (val) {
+      pushHist(); n.text = val; markDirty(); draw();
+    });
+  }
+
+  function editEdge(id) {
+    const ed = doc.edges.find(function (x) { return x.id === id; }); if (!ed) return;
+    const a = byId(ed.from), b = byId(ed.to); if (!a || !b) return;
+    const mid = edgeMid(a, b, ed.fs || 'r', ed.ts || 'l');
+    const r = svg.getBoundingClientRect();
+    const box = { x: r.left + mid.x * zoom + px - 70, y: r.top + mid.y * zoom + py - 16, w: 140, h: 32 };
+    openTextarea(box, ed.label || '', function (val) {
+      pushHist(); ed.label = val; markDirty(); draw();
+    });
+  }
+
+  function openInline(n, cb) {
+    const r = svg.getBoundingClientRect();
+    const box = { x: r.left + n.x * zoom + px, y: r.top + n.y * zoom + py, w: n.w * zoom, h: n.h * zoom };
+    openTextarea(box, n.text || '', cb, true);
+  }
+
+  function openTextarea(box, value, cb, multiline) {
+    const old = document.getElementById('flow-inline'); if (old) old.remove();
+    const ta = document.createElement('textarea');
+    ta.id = 'flow-inline';
+    ta.value = value;
+    ta.style.cssText = 'position:fixed;left:' + box.x + 'px;top:' + box.y + 'px;width:' + Math.max(90, box.w) + 'px;height:' + Math.max(34, box.h) + 'px;z-index:9999;border:2px solid #4a90d9;border-radius:6px;padding:4px 6px;font-size:13px;line-height:1.4;text-align:center;resize:none;outline:none;box-shadow:0 4px 16px rgba(0,0,0,.15);font-family:inherit';
+    document.body.appendChild(ta);
+    editing = true;
+    ta.focus(); ta.select();
+    let done = false;
+    function finish(ok) {
+      if (done) return; done = true; editing = false;
+      const v = ta.value;
+      ta.remove();
+      if (ok) cb(v.replace(/\s+$/, ''));
+      else draw();
+    }
+    ta.addEventListener('blur', function () { finish(true); });
+    ta.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !multiline) { e.preventDefault(); finish(true); }
+      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+  }
+
+  // ---------- 编辑操作 ----------
+  function addNodeAtCenter(shape) {
+    const c = centerWorld();
+    const id = addNodeAt(shape, c.x - 75, c.y - 30, shape === 'decision' ? '判断？' : '新节点');
+    sel = { type: 'node', id: id };
+    markDirty(); draw();
+    setTimeout(function () { editNode(id); }, 20);
+  }
+
+  function addNodeAt(shape, x, y, text) {
+    const s = SHAPES[shape] || SHAPES.process;
+    const n = { id: uid(), text: text, x: Math.round(x / SNAP) * SNAP, y: Math.round(y / SNAP) * SNAP, w: s.w, h: s.h, shape: shape, fill: '#ffffff' };
+    pushHist();
+    doc.nodes.push(n);
+    return n.id;
+  }
+
+  function applyColor(c) {
+    if (!sel || sel.type !== 'node') { toast('请先选中一个节点'); return; }
+    const n = byId(sel.id); if (!n) return;
+    pushHist(); n.fill = c; markDirty(); draw();
+  }
+
+  function delSel() {
+    if (!sel) return;
+    pushHist();
+    if (sel.type === 'node') {
+      doc.nodes = doc.nodes.filter(function (n) { return n.id !== sel.id; });
+      doc.edges = doc.edges.filter(function (e) { return e.from !== sel.id && e.to !== sel.id; });
+    } else {
+      doc.edges = doc.edges.filter(function (e) { return e.id !== sel.id; });
+    }
+    sel = null; markDirty(); draw();
+  }
+
+  function zoomBy(k) {
+    const r = svg.getBoundingClientRect();
+    const mx = r.width / 2, my = r.height / 2;
+    const nz = Math.min(3, Math.max(0.25, zoom * k));
+    px = mx - (mx - px) * (nz / zoom);
+    py = my - (my - py) * (nz / zoom);
+    zoom = nz; draw(); commitView();
+  }
+
+  function fit() {
+    if (!doc || !doc.nodes.length) return;
+    const r = svg.getBoundingClientRect();
+    let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
+    doc.nodes.forEach(function (n) {
+      x1 = Math.min(x1, n.x); y1 = Math.min(y1, n.y);
+      x2 = Math.max(x2, n.x + n.w); y2 = Math.max(y2, n.y + n.h);
+    });
+    const pad = 60;
+    const z = Math.min((r.width - pad * 2) / (x2 - x1 || 1), (r.height - pad * 2) / (y2 - y1 || 1), 2);
+    zoom = Math.max(0.25, z);
+    px = (r.width - (x2 - x1) * zoom) / 2 - x1 * zoom;
+    py = (r.height - (y2 - y1) * zoom) / 2 - y1 * zoom;
+    draw(); commitView();
+  }
+
+  function autoLayout() {
+    if (!doc || !doc.nodes.length) return;
+    pushHist();
+    const indeg = {};
+    doc.nodes.forEach(function (n) { indeg[n.id] = 0; });
+    doc.edges.forEach(function (e) { if (indeg[e.to] !== undefined) indeg[e.to]++; });
+    const level = {}, queue = [];
+    doc.nodes.forEach(function (n) { if (!indeg[n.id]) { level[n.id] = 0; queue.push(n.id); } });
+    if (!queue.length && doc.nodes.length) { level[doc.nodes[0].id] = 0; queue.push(doc.nodes[0].id); }
+    let guard = 0;
+    while (queue.length && guard++ < 5000) {
+      const id = queue.shift();
+      doc.edges.filter(function (e) { return e.from === id; }).forEach(function (e) {
+        const L = (level[id] || 0) + 1;
+        if (level[e.to] === undefined || level[e.to] < L) { level[e.to] = L; queue.push(e.to); }
+      });
+    }
+    const rows = {};
+    doc.nodes.forEach(function (n) {
+      const L = level[n.id] === undefined ? 0 : level[n.id];
+      (rows[L] = rows[L] || []).push(n);
+    });
+    const yGap = 110, xGap = 80;
+    Object.keys(rows).forEach(function (k) {
+      const L = parseInt(k, 10);
+      let x = 120;
+      rows[L].forEach(function (n) {
+        n.x = x; n.y = 100 + L * yGap;
+        x += n.w + xGap;
+      });
+    });
+    markDirty(); draw(); fit();
+  }
+
+  // ---------- 历史 ----------
+  function pushHist(silent) {
+    if (!doc) return;
+    if (!silent) {
+      const cur = JSON.stringify(doc);
+      if (hist[hIdx] === cur) return;
+    }
+    hist = hist.slice(0, hIdx + 1);
+    hist.push(JSON.stringify(doc));
+    if (hist.length > 60) hist.shift();
+    hIdx = hist.length - 1;
+  }
+  function undo() {
+    if (hIdx <= 0) return;
+    hIdx--;
+    applyHist();
+  }
+  function redo() {
+    if (hIdx >= hist.length - 1) return;
+    hIdx++;
+    applyHist();
+  }
+  function applyHist() {
+    try { doc = JSON.parse(hist[hIdx]); } catch (e) { return; }
+    sel = null; markDirty(); draw();
+  }
+
+  function commitView() { markDirty(); }
+
+  function markDirty() {
+    if (typeof window.scheduleAutoSave === 'function') { try { window.scheduleAutoSave(); } catch (e) { } }
+  }
+
+  function toast(msg) {
+    if (typeof window.toast === 'function') window.toast(msg);
+  }
+
+  // ---------- 示例图 ----------
+  const DEMOS = {
+    leave: function () {
+      const d = { mode: 'flow', v: 1, name: '示例·请假审批', nodes: [], edges: [], view: { zoom: 1, px: 0, py: 0 } };
+      addNodeTo(d, 'a', '开始：员工请假', 340, 60, 'term', '#e6f7ef');
+      addNodeTo(d, 'b', '填写请假单\n（事由 / 天数）', 330, 170, 'process', '#e8f0fe');
+      addNodeTo(d, 'c', '直属主管审批', 330, 290, 'decision', '#fff7e6');
+      addNodeTo(d, 'd', '人事备案', 620, 295, 'process', '#e8f0fe');
+      addNodeTo(d, 'e', '结束', 640, 410, 'term', '#fdecea');
+      addNodeTo(d, 'f', '退回修改', 90, 300, 'process', '#fdecea');
+      d.edges = [
+        E('a', 'b', 'b', 't'), E('b', 'c', 'b', 't'),
+        E('c', 'd', 'r', 'l', '通过'), E('c', 'f', 'l', 'r', '不通过'),
+        E('f', 'b', 't', 'l'), E('d', 'e', 'b', 't')
+      ];
+      return d;
+    },
+    login: function () {
+      const d = { mode: 'flow', v: 1, name: '示例·登录校验', nodes: [], edges: [], view: { zoom: 1, px: 0, py: 0 } };
+      addNodeTo(d, 'a', '开始', 60, 200, 'term', '#e6f7ef');
+      addNodeTo(d, 'b', '输入账号 / 密码', 220, 190, 'process', '#e8f0fe');
+      addNodeTo(d, 'c', '校验账号密码', 430, 180, 'decision', '#fff7e6');
+      addNodeTo(d, 'd', '提示错误\n允许重试 3 次', 200, 340, 'process', '#fdecea');
+      addNodeTo(d, 'e', '加载用户数据', 660, 190, 'process', '#e8f0fe');
+      addNodeTo(d, 'f', '进入主页', 860, 200, 'term', '#e6f7ef');
+      d.edges = [
+        E('a', 'b', 'r', 'l'), E('b', 'c', 'r', 'l'),
+        E('c', 'e', 'r', 'l', '通过'), E('c', 'd', 'b', 't', '失败'),
+        E('d', 'b', 't', 'b'), E('e', 'f', 'r', 'l')
+      ];
+      return d;
+    },
+    release: function () {
+      const d = { mode: 'flow', v: 1, name: '示例·版本发布', nodes: [], edges: [], view: { zoom: 1, px: 0, py: 0 } };
+      addNodeTo(d, 'a', '开始', 340, 50, 'term', '#e6f7ef');
+      addNodeTo(d, 'b', '提交发布申请', 330, 150, 'process', '#e8f0fe');
+      addNodeTo(d, 'c', '评审是否通过', 330, 265, 'decision', '#fff7e6');
+      addNodeTo(d, 'd', '修改方案', 90, 275, 'process', '#fdecea');
+      addNodeTo(d, 'e', '打包构建', 600, 165, 'process', '#e8f0fe');
+      addNodeTo(d, 'f', '灰度上线', 600, 275, 'process', '#e8f0fe');
+      addNodeTo(d, 'g', '监控指标', 600, 385, 'process', '#f3e8fd');
+      addNodeTo(d, 'h', '全量发布', 820, 385, 'process', '#e8f0fe');
+      addNodeTo(d, 'i', '结束', 830, 490, 'term', '#fdecea');
+      d.edges = [
+        E('a', 'b', 'b', 't'), E('b', 'c', 'b', 't'),
+        E('c', 'd', 'l', 'r', '驳回'), E('d', 'b', 't', 'l'),
+        E('c', 'e', 'r', 'l', '通过'), E('e', 'f', 'b', 't'),
+        E('f', 'g', 'b', 't'), E('g', 'h', 'r', 'l'), E('h', 'i', 'b', 't')
+      ];
+      return d;
+    }
+  };
+  function E(from, to, fs, ts, label) { return { id: uid(), from: from, to: to, fs: fs, ts: ts, label: label || '' }; }
+
+  function showDemoMenu(btn) {
+    const old = document.getElementById('flow-demo-menu'); if (old) { old.remove(); return; }
+    const m = document.createElement('div');
+    m.id = 'flow-demo-menu';
+    m.style.cssText = 'position:absolute;top:34px;left:0;background:#fff;border:1px solid #d5dbe5;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.14);padding:4px;z-index:20;min-width:150px';
+    [['leave', '请假审批流程'], ['login', '登录校验流程'], ['release', '版本发布流程']].forEach(function (it) {
+      const b = document.createElement('div');
+      b.textContent = it[1];
+      b.style.cssText = 'padding:6px 10px;font-size:12px;border-radius:5px;cursor:pointer;color:#333';
+      b.onmouseenter = function () { b.style.background = '#eef4fd'; };
+      b.onmouseleave = function () { b.style.background = 'transparent'; };
+      b.onclick = function () {
+        pushHist();
+        doc = DEMOS[it[0]]();
+        sel = null; m.remove(); markDirty(); draw(); fit();
+        toast('已载入示例：' + it[1]);
+      };
+      m.appendChild(b);
+    });
+    btn.parentNode.style.position = 'relative';
+    btn.parentNode.appendChild(m);
+  }
+
+  // ---------- 对外 ----------
+  window.FlowEditor = {
+    get active() { return active; },
+    isFlowJSON: isFlowJSON,
+    newDocJSON: function (name) { return JSON.stringify(newDoc(name)); },
+    load: load,
+    reset: reset,
+    serialize: serialize,
+    render: function () {
+      ensureLayer();
+      if (!layer) return;
+      layer.style.display = 'block';
+      const c = document.getElementById('canvas');
+      if (c) c.style.display = 'none';
+      if (needFit) { needFit = false; fit(); } else { draw(); }
+      if (typeof window.scheduleAutoSave === 'function') { try { window.scheduleAutoSave(); } catch (e) { } }
+    },
+    placeholderRoot: placeholderRoot,
+    demo: function (k) { if (!doc) return; pushHist(); doc = DEMOS[k](); draw(); fit(); markDirty(); }
+  };
+})();
