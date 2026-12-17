@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  思维导图网页版 · 编辑器主界面        当前版本 2.01
+  思维导图网页版 · 编辑器主界面        当前版本 2.02
   ★ 版本规则(改代码者必读): 每次修改 +0.01, 2.99 升 3.0。
     改完必须同步"三处版本号", 三处一致才算改完:
       ① 本备注的「当前版本」
@@ -22,7 +22,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ffffff">
-<title>思维导图编辑器 v2.00</title>
+<title>思维导图编辑器 v2.02</title>
 <link rel="manifest" href="data:application/json;base64,eyJuYW1lIjoi5o6o5Y+R5bqP57yW566h55CG5ZmoIiwic2hvcnRfbmFtZSI6IuaOqOWPkea2pyIsInN0YXJ0X3VybCI6Ii4iLCJkaXNwbGF5Ijoic3RhbmRhbG9uZSIsImJhY2tncm91bmRfY29sb3IiOiIjZmZmZmZmIiwidGhlbWVfY29sb3IiOiIjZmZmZmZmIiwib3JpZW50YXRpb24iOiJhbnkifQ==">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
@@ -182,7 +182,7 @@ body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;overflow:hidden;back
   <span id="versionInfo" class="version-info"></span>
   <span id="userInfo" class="user-info" style="display:none"><span class="user-name" id="displayUserName"></span><button class="logout-btn" onclick="doLogout()">登出</button></span>
   <label style="font-size:11px;color:#666;cursor:pointer;display:flex;align-items:center;gap:2px;flex-shrink:0;user-select:none;-webkit-user-select:none"><input type="checkbox" id="browseModeCb" onchange="toggleBrowseMode(this.checked)"> 浏览</label>
-  <span id="appVersionBadge" class="app-ver" title="思维导图网页版 编辑器 版本号">v2.01</span>
+  <span id="appVersionBadge" class="app-ver" title="思维导图网页版 编辑器 版本号">v2.02</span>
   <button onclick="showHelp()" title="快捷键说明" style="padding:3px 6px;border:1px solid #ccc;border-radius:3px;background:#fff;cursor:pointer;font-size:11px;font-family:inherit">❓</button>
   <input type="file" id="fileInput" accept=".txt" style="display:none" onchange="handleFile(event)">
 </div>
@@ -259,7 +259,12 @@ body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;overflow:hidden;back
 </div>
 <div id="import-modal">
   <div class="modal-box">
-    <h3>新建思维导图</h3>
+    <h3>新建</h3>
+    <label>类型</label>
+    <div style="display:flex;gap:8px;margin:4px 0 10px">
+      <label style="flex:1;display:flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px"><input type="radio" name="newFileType" value="mind" checked>🧠 思维导图</label>
+      <label style="flex:1;display:flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px"><input type="radio" name="newFileType" value="flow">🔀 流程图</label>
+    </div>
     <label>文件名（必填）</label>
     <input id="newFileName" type="text" placeholder="输入文件名" style="width:100%;padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:14px;margin:4px 0 10px;box-sizing:border-box">
     <label>导入结构文本（可选，留空则自动创建默认结构）</label>
@@ -302,6 +307,7 @@ body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;overflow:hidden;back
   <div class="menu-item" onclick="toggleCollapse()">🔄 折叠/展开下级</div>
 </div>
 <div id="toast"></div>
+<script src="流程图.js"></script>
 <script>
 // ===================== 登录认证系统（iframe引用denglu.html） =====================
 const LOGIN_API_URL = "https://1408347752-dxgsap4qrj.ap-guangzhou.tencentscf.com";
@@ -877,6 +883,8 @@ function wrapText(text,font,maxWidth){
 }
 
 function parseText(text){
+  if(window.FlowEditor&&FlowEditor.isFlowJSON(text)){FlowEditor.load(text);return FlowEditor.placeholderRoot()}
+  if(window.FlowEditor)FlowEditor.reset();
   MindNode._nextId=1;
   const marker='(以下开始为本思维导图模板说明，勿增删)';
   const mi=text.indexOf(marker);
@@ -930,6 +938,7 @@ function parseText(text){
 }
 
 function exportNodeText(node,indent=0){
+  if(indent===0&&window.FlowEditor&&FlowEditor.active)return FlowEditor.serialize();
   const nlIdx=node.text.indexOf('\n');
   const collapseMark=node.collapsed?' ◈':'';
   const widthMark=node.customWidth>0?' ◆'+node.customWidth:'';
@@ -1020,6 +1029,9 @@ function indexNodes(node){nodeMap[node.id]=node;if(!node.collapsed)for(const c o
 
 let isRendering=false;
 function render(){
+  if(window.FlowEditor&&FlowEditor.active){
+    if(!currentFileName){FlowEditor.reset()}else{FlowEditor.render();return}
+  }
   if(isRendering)return;
   if(document.getElementById('inline-editor').style.display==='block')finishInlineEdit();
   hideNodeQuickMenu();
@@ -1821,6 +1833,7 @@ function getDefaultFileName(){
 // TXT模式：纯文本编辑，替代画布的思维导图编辑
 // ============================================================
 function toggleTxtMode(){
+  if(window.FlowEditor&&FlowEditor.active){toast('流程图文件不支持 TXT 模式');return}
   const panel=document.getElementById('txtModePanel');
   const ta=document.getElementById('txtModeEditor');
   const btn=document.getElementById('txtModeBtn');
@@ -1903,8 +1916,14 @@ function doImport(){
   if(!fileName)fileName=getDefaultFileName();
   if(!fileName.endsWith('.txt'))fileName+='.txt';
   const text=document.getElementById('importText').value;
+  const _typeEl=document.querySelector('input[name="newFileType"]:checked');
+  const isFlow=!!(_typeEl&&_typeEl.value==='flow');
   pushHistory();
-  if(text.trim()){
+  if(isFlow&&window.FlowEditor&&FlowEditor.isFlowJSON(text)){
+    root=parseText(text);selectedNode=null;
+  }else if(isFlow&&window.FlowEditor){
+    root=parseText(FlowEditor.newDocJSON(fileName.replace('.txt','')));selectedNode=null;
+  }else if(text.trim()){
     root=parseText(text);selectedNode=null;
   }else{
     const rootName=fileName.replace('.txt','');
