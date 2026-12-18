@@ -18,6 +18,9 @@
   let drag = null, connect = null, tempPath = null;
   let marquee = null;
   let spaceDown = false;
+  let spacePanned = false;
+  let clip = null;         // 剪贴板：{nodes,edges,n}
+  let find = { on: false, q: '', hits: [], idx: -1 };   // 搜索态（不进文档、不进撤销栈）
   let editing = false;
   let closeEditor = null;
   let needFit = false;
@@ -77,6 +80,7 @@
       n.w = w > 0 ? w : SHAPES[s].w;
       n.h = h > 0 ? h : SHAPES[s].h;
       if (typeof n.fill !== 'string' || !n.fill) n.fill = '#ffffff';
+      n.collapsed = !!n.collapsed;
     });
     d.edges.forEach(function (e) {
       if (!e.id) e.id = uid();
@@ -97,6 +101,7 @@
     px = num(v.px, 0); py = num(v.py, 0);
     active = true; sel = null; selNodes = []; hist = []; hIdx = -1; needFit = true;
     ensureLayer();
+    clearFindUI();
     layer.style.display = 'block';
     const c = document.getElementById('canvas');
     if (c) c.style.display = 'none';
@@ -106,7 +111,8 @@
 
   function reset() {
     active = false; doc = null; sel = null; selNodes = []; drag = null; connect = null;
-    spaceDown = false;
+    spaceDown = false; spacePanned = false;
+    clearFindUI();
     if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     closeExportMenu();
     if (marquee) { marquee.remove(); marquee = null; }
@@ -152,7 +158,16 @@
     '.flow-edge{cursor:pointer}.flow-edge-line{fill:none;stroke:#7a8699;stroke-width:1.8}' +
     '.flow-edge-line.temp{stroke:#4a90d9;stroke-dasharray:4 3}' +
     '.flow-edge.sel .flow-edge-line{stroke:#4a90d9;stroke-width:2.4}' +
-    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fbfcfe;stroke-width:3px;stroke-linejoin:round}';
+    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fbfcfe;stroke-width:3px;stroke-linejoin:round}' +
+    '.flow-node.collapsed .flow-shape{stroke-dasharray:7 4}' +
+    '.flow-node.hit .flow-shape{stroke:#f59e0b;stroke-width:3.2;filter:drop-shadow(0 0 5px rgba(245,158,11,.9))}' +
+    '.flow-node.hit.cur .flow-shape{stroke:#e11d48;stroke-width:3.8}' +
+    '.flow-badge circle{fill:#fff;stroke:#9aa7ba;stroke-width:1.2}' +
+    '.flow-badge text{font-size:9.5px;fill:#5b6472;text-anchor:middle;font-family:"Microsoft YaHei","PingFang SC",sans-serif;pointer-events:none;user-select:none}' +
+    '#flow-search{display:none;width:120px;padding:3px 6px;font:inherit;font-size:12px;border:1px solid #d5dbe5;border-radius:5px;outline:none}' +
+    '#flow-search:focus{border-color:#4a90d9}' +
+    '#flow-search-count{color:#98a2b3;font-size:11px;white-space:nowrap}' +
+    '#flow-findwrap .fnav{display:none;padding:3px 5px}';
 
   function injectCSS() {
     if (document.getElementById('flow-style')) return;
@@ -176,6 +191,17 @@
       }).join('') + '</span>' +
       '<span class="ft-group"><button data-act="child" title="给选中节点加子节点（Tab）">＋子节点</button>' +
       '<button data-act="sib" title="在选中节点下方加同级节点（Enter）">＋同级</button></span>' +
+      '<span class="ft-group"><button data-act="fold" title="折叠/展开选中节点的整棵子树（空格）">⊟ 折叠/展开</button>' +
+      '<button data-act="up" title="与上一个同级节点交换位置（Alt+↑）">↑同级</button>' +
+      '<button data-act="down" title="与下一个同级节点交换位置（Alt+↓）">↓同级</button></span>' +
+      '<span class="ft-group"><button data-act="copy" title="复制选中节点及其整棵子树（Ctrl+C）">⧉ 复制</button>' +
+      '<button data-act="cut" title="剪切选中节点及其整棵子树（Ctrl+X）">✂ 剪切</button>' +
+      '<button data-act="paste" title="粘贴到画布（Ctrl+V）">📋 粘贴</button></span>' +
+      '<span class="ft-group" id="flow-findwrap"><button data-act="find" title="搜索节点文字（Ctrl+F）">🔍 搜索</button>' +
+      '<input id="flow-search" type="text" placeholder="搜索节点…" autocomplete="off">' +
+      '<button data-act="fprev" class="fnav" title="上一个（Shift+Enter）">▲</button>' +
+      '<button data-act="fnext" class="fnav" title="下一个（Enter）">▼</button>' +
+      '<span id="flow-search-count"></span></span>' +
       '<span class="ft-group" id="flow-colors">' + COLORS.map(function (c) {
         return '<i data-color="' + c + '" style="background:' + c + '"></i>';
       }).join('') + '</span>' +
@@ -188,7 +214,7 @@
       '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button>' +
       '<button data-act="export" title="导出为 PNG 图片 / SVG 矢量图（不含网格与选中效果）">⬇ 导出</button></span>' +
       '<span id="flow-selinfo"></span>' +
-      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级 · 方向键微调(Shift 1px) · 导出 PNG/SVG</span>' +
+      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级 · 空格 = 折叠/展开 · Ctrl+C/X/V = 复制剪切粘贴 · Alt+↑↓ = 同级换位 · Ctrl+F = 搜索 · 方向键微调(Shift 1px) · 导出 PNG/SVG</span>' +
       '</div>' +
       '<svg id="flow-canvas"><defs>' +
       '<pattern id="flowGrid" width="20" height="20" patternUnits="userSpaceOnUse">' +
@@ -222,9 +248,28 @@
       else if (act === 'tree') treeLayout();
       else if (act === 'child') addChild();
       else if (act === 'sib') addSibling();
+      else if (act === 'fold') toggleCollapse();
+      else if (act === 'up') moveSibling(-1);
+      else if (act === 'down') moveSibling(1);
+      else if (act === 'copy') copySel(false);
+      else if (act === 'cut') copySel(true);
+      else if (act === 'paste') pasteSel();
+      else if (act === 'find') { if (find.on) closeFind(); else openFind(); }
+      else if (act === 'fnext') goFind(1);
+      else if (act === 'fprev') goFind(-1);
       else if (act === 'demo') showDemoMenu(b);
       else if (act === 'export') showExportMenu(b);
     });
+
+    const fin = layer.querySelector('#flow-search');
+    if (fin) {
+      fin.addEventListener('input', function () { find.q = fin.value; runFind(true); });
+      fin.addEventListener('keydown', function (e) {
+        e.stopPropagation();
+        if (e.key === 'Enter') { e.preventDefault(); goFind(e.shiftKey ? -1 : 1); }
+        else if (e.key === 'Escape') { e.preventDefault(); closeFind(); }
+      });
+    }
 
     svg.addEventListener('wheel', function (e) {
       if (!active) return;
@@ -247,19 +292,41 @@
     svg.addEventListener('contextmenu', function (e) { if (active) e.preventDefault(); });
 
     document.addEventListener('keyup', function (e) {
-      if (e.code === 'Space' || e.key === ' ') { spaceDown = false; updateCursor(); }
+      if (e.code === 'Space' || e.key === ' ') {
+        const tap = spaceDown && !spacePanned;
+        spaceDown = false; spacePanned = false; updateCursor();
+        if (!tap || !active || editing) return;
+        const tag = (e.target && e.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+        if (selNodes.length) { e.preventDefault(); toggleCollapse(); }
+      }
     }, true);
-    window.addEventListener('blur', function () { spaceDown = false; updateCursor(); });
+    window.addEventListener('blur', function () { spaceDown = false; spacePanned = false; updateCursor(); });
 
     document.addEventListener('keydown', function (e) {
       if (!active || editing) return;
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable) return;
-      if (e.code === 'Space' || e.key === ' ') { spaceDown = true; updateCursor(); e.preventDefault(); return; }
+      if (e.code === 'Space' || e.key === ' ') {
+        if (!spaceDown) { spaceDown = true; spacePanned = false; }
+        updateCursor(); e.preventDefault(); return;
+      }
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); e.stopImmediatePropagation(); undo(); return; }
       if (ctrl && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); e.stopImmediatePropagation(); redo(); return; }
+      if (ctrl) {
+        const k = e.key.toLowerCase();
+        if (k === 'c') { e.preventDefault(); e.stopImmediatePropagation(); copySel(false); return; }
+        if (k === 'x') { e.preventDefault(); e.stopImmediatePropagation(); copySel(true); return; }
+        if (k === 'v') { e.preventDefault(); e.stopImmediatePropagation(); pasteSel(); return; }
+        if (k === 'f') { e.preventDefault(); e.stopImmediatePropagation(); openFind(); return; }
+      }
       if (e.key.indexOf('Arrow') === 0 && selNodes.length) {
+        if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          moveSibling(e.key === 'ArrowUp' ? -1 : 1);
+          return;
+        }
         const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
         if (dir) {
           e.preventDefault(); e.stopImmediatePropagation();
@@ -277,6 +344,7 @@
       }
       if (e.key === 'Escape') {
         if (exportMenu) { closeExportMenu(); e.stopImmediatePropagation(); return; }
+        if (find.on) { closeFind(); e.stopImmediatePropagation(); return; }
         sel = null; selNodes = []; draw(); e.stopImmediatePropagation(); return;
       }
       if (e.key === '=' || e.key === '+') { e.preventDefault(); e.stopImmediatePropagation(); zoomBy(1.2); return; }
@@ -312,13 +380,16 @@
     grid.setAttribute('data-bg', '1');
     world.appendChild(grid);
 
+    const hid = hiddenSet();
     doc.edges.forEach(function (ed) {
+      if (hid[ed.from] || hid[ed.to]) return;
       const g = edgeEl(ed);
       if (g) world.appendChild(g);
     });
 
-    doc.nodes.forEach(function (n) { world.appendChild(nodeEl(n)); });
+    doc.nodes.forEach(function (n) { if (hid[n.id]) return; world.appendChild(nodeEl(n)); });
     updateSelInfo();
+    updateFindCount();
   }
 
   // plain=true 时用于导出：不带选中样式
@@ -389,12 +460,34 @@
       c.setAttribute('class', 'flow-port'); c.setAttribute('data-port', side);
       g.appendChild(c);
     });
+
+    // 折叠标记：右下角小圆；折叠时显示被隐藏的后代数量
+    if (hasKids(n.id)) {
+      const cnt = n.collapsed ? descendants(n.id).length : 0;
+      const bg = document.createElementNS(NS, 'g');
+      bg.setAttribute('class', 'flow-badge');
+      const dc = document.createElementNS(NS, 'circle');
+      dc.setAttribute('cx', n.w - 3); dc.setAttribute('cy', n.h - 3); dc.setAttribute('r', 9.5);
+      bg.appendChild(dc);
+      const dt = document.createElementNS(NS, 'text');
+      dt.setAttribute('x', n.w - 3); dt.setAttribute('y', n.h + 0.5);
+      dt.textContent = n.collapsed ? ('+' + (cnt > 99 ? '99' : cnt)) : '▾';
+      bg.appendChild(dt);
+      g.appendChild(bg);
+    }
     return g;
   }
 
   function nodeClass(id) {
     const on = selNodes.indexOf(id) >= 0;
-    return 'flow-node' + (on ? ' sel' : '') + (on && selNodes.length > 1 ? ' multi' : '');
+    let c = 'flow-node' + (on ? ' sel' : '') + (on && selNodes.length > 1 ? ' multi' : '');
+    const n = byId(id);
+    if (n && n.collapsed) c += ' collapsed';
+    if (find.hits.indexOf(id) >= 0) {
+      c += ' hit';
+      if (find.idx >= 0 && find.hits[find.idx] === id) c += ' cur';
+    }
+    return c;
   }
 
   function shapePath(n) {
@@ -495,6 +588,7 @@
     }
     // 平移：中键 / 右键 / 空格+左键
     if (e.button === 1 || e.button === 2 || (e.button === 0 && spaceDown)) {
+      if (e.button === 0) spacePanned = true;
       drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py };
       svg.style.cursor = 'grabbing';
       e.preventDefault();
@@ -650,7 +744,7 @@
       if (drag.moved) {
         const a = toWorld(Math.min(drag.sx, e.clientX), Math.min(drag.sy, e.clientY));
         const b = toWorld(Math.max(drag.sx, e.clientX), Math.max(drag.sy, e.clientY));
-        const hitIds = doc.nodes.filter(function (n) {
+        const hitIds = visibleNodes().filter(function (n) {
           return n.x < b.x && n.x + n.w > a.x && n.y < b.y && n.y + n.h > a.y;
         }).map(function (n) { return n.id; });
         let ids = hitIds;
@@ -791,6 +885,7 @@
     const pid = primaryId();
     if (!pid) { toast('请先选中一个节点'); return; }
     const p = byId(pid); if (!p) return;
+    if (p.collapsed) p.collapsed = false;   // 折叠状态下新增子节点会自动展开，避免新节点被藏起来
     const kids = kidsOf(pid);
     let y = p.y;
     if (kids.length) {
@@ -860,11 +955,246 @@
     zoom = nz; draw(); commitView();
   }
 
+  // ---------- 折叠 / 展开子树 ----------
+  function edgeKids(id) {
+    const out = [];
+    doc.edges.forEach(function (e) {
+      if (e.from !== id || e.from === e.to) return;
+      if (out.indexOf(e.to) < 0 && byId(e.to)) out.push(e.to);
+    });
+    return out;
+  }
+
+  function hasKids(id) { return edgeKids(id).length > 0; }
+
+  // 沿边方向收集全部后代（自带环检测）
+  function descendants(id) {
+    const out = [], seen = {}, st = [id];
+    seen[id] = 1;
+    while (st.length) {
+      const cur = st.shift();
+      doc.edges.forEach(function (e) {
+        if (e.from !== cur || e.from === e.to) return;
+        if (seen[e.to] || !byId(e.to)) return;
+        seen[e.to] = 1; out.push(e.to); st.push(e.to);
+      });
+    }
+    return out;
+  }
+
+  // 因为某个祖先折叠而被隐藏的节点集合
+  function hiddenSet() {
+    const hid = {};
+    doc.nodes.forEach(function (n) {
+      if (!n.collapsed) return;
+      descendants(n.id).forEach(function (d) { hid[d] = 1; });
+    });
+    return hid;
+  }
+
+  function visibleNodes() {
+    if (!doc) return [];
+    const hid = hiddenSet();
+    return doc.nodes.filter(function (n) { return !hid[n.id]; });
+  }
+
+  function toggleCollapse() {
+    const id = primaryId();
+    if (!id) { toast('请先选中一个节点'); return; }
+    const n = byId(id); if (!n) return;
+    if (!hasKids(id)) { toast('该节点没有子节点，无需折叠'); return; }
+    const cnt = descendants(id).length;
+    n.collapsed = !n.collapsed;
+    const hid = hiddenSet();
+    if (sel && sel.type === 'node' && hid[sel.id]) {
+      selNodes = selNodes.filter(function (x) { return !hid[x]; });
+      sel = selNodes.length ? { type: 'node', id: selNodes[selNodes.length - 1] } : null;
+    }
+    snap(); markDirty(); draw();
+    toast(n.collapsed ? ('已折叠，隐藏 ' + cnt + ' 个后代') : '已展开');
+  }
+
+  // ---------- 复制 / 剪切 / 粘贴 ----------
+  function subtreeIds(roots) {
+    const out = [], seen = {}, st = roots.slice();
+    while (st.length) {
+      const id = st.shift();
+      if (seen[id]) continue;
+      seen[id] = 1;
+      if (!byId(id)) continue;
+      out.push(id);
+      descendants(id).forEach(function (d) { if (!seen[d]) st.push(d); });
+    }
+    return out;
+  }
+
+  function copySel(cut) {
+    if (!selNodes.length) { toast('请先选中要' + (cut ? '剪切' : '复制') + '的节点'); return; }
+    const ids = subtreeIds(selNodes);
+    const set = {};
+    ids.forEach(function (x) { set[x] = true; });
+    const nodes = [], edges = [];
+    ids.forEach(function (x) {
+      const n = byId(x);
+      if (!n) return;
+      nodes.push({ id: n.id, text: n.text, x: n.x, y: n.y, w: n.w, h: n.h, shape: n.shape, fill: n.fill, collapsed: !!n.collapsed });
+    });
+    doc.edges.forEach(function (e) {
+      if (set[e.from] && set[e.to]) edges.push({ id: e.id, from: e.from, to: e.to, fs: e.fs, ts: e.ts, label: e.label || '' });
+    });
+    if (!nodes.length) return;
+    clip = { nodes: nodes, edges: edges, n: 0 };
+    if (!cut) { toast('已复制 ' + nodes.length + ' 个节点'); return; }
+    doc.nodes = doc.nodes.filter(function (n) { return !set[n.id]; });
+    doc.edges = doc.edges.filter(function (e) { return !set[e.from] && !set[e.to]; });
+    sel = null; selNodes = [];
+    snap(); markDirty(); draw();
+    toast('已剪切 ' + nodes.length + ' 个节点');
+  }
+
+  function pasteSel() {
+    if (!clip || !clip.nodes.length) { toast('剪贴板为空，请先复制节点'); return; }
+    clip.n = (clip.n || 0) + 1;
+    const off = 40 * clip.n;
+    const map = {}, pairs = [], hasIn = {};
+    clip.edges.forEach(function (e) { hasIn[e.to] = 1; });
+    clip.nodes.forEach(function (src) {
+      const n = {
+        id: uid(), text: src.text, x: src.x + off, y: src.y + off,
+        w: src.w, h: src.h, shape: src.shape, fill: src.fill
+      };
+      if (src.collapsed) n.collapsed = true;
+      map[src.id] = n.id;
+      doc.nodes.push(n);
+      pairs.push({ src: src, node: n });
+    });
+    clip.edges.forEach(function (e) {
+      if (!map[e.from] || !map[e.to]) return;
+      doc.edges.push({ id: uid(), from: map[e.from], to: map[e.to], fs: e.fs, ts: e.ts, label: e.label || '' });
+    });
+    const roots = pairs.filter(function (p) { return !hasIn[p.src.id]; }).map(function (p) { return p.node.id; });
+    selNodes = roots.length ? roots : [pairs[pairs.length - 1].node.id];
+    sel = { type: 'node', id: selNodes[selNodes.length - 1] };
+    snap(); markDirty(); draw();
+    toast('已粘贴 ' + pairs.length + ' 个节点');
+  }
+
+  // ---------- 同级上移 / 下移 ----------
+  function shiftDesc(id, dy, skip) {
+    descendants(id).forEach(function (x) {
+      if (skip && skip[x]) return;
+      const n = byId(x);
+      if (n) n.y += dy;
+    });
+  }
+
+  function moveSibling(dir) {
+    const id = primaryId();
+    if (!id) { toast('请先选中一个节点'); return; }
+    const cur = byId(id); if (!cur) return;
+    const par = parentOf(id);
+    if (!par) { toast('当前节点没有父节点，无法同级移动'); return; }
+    const sibs = kidsOf(par.id);
+    if (sibs.length < 2) { toast('没有可交换的同级节点'); return; }
+    const i = sibs.findIndex(function (n) { return n.id === id; });
+    if (i < 0) return;
+    const j = i + dir;
+    if (j < 0 || j >= sibs.length) { toast(dir < 0 ? '已经是第一个同级节点' : '已经是最后一个同级节点'); return; }
+    sibs.splice(i, 1);
+    sibs.splice(j, 0, cur);
+    const skip = {};
+    sibs.forEach(function (n) { skip[n.id] = 1; });
+    let top = 1e9;
+    sibs.forEach(function (n) { top = Math.min(top, n.y); });
+    let y = Math.round(top / SNAP) * SNAP;
+    sibs.forEach(function (s) {
+      const ny = Math.round(y / SNAP) * SNAP;
+      const dy = ny - s.y;
+      if (dy) { s.y = ny; shiftDesc(s.id, dy, skip); }
+      y = ny + s.h + 70;
+    });
+    snap(); markDirty(); draw();
+  }
+
+  // ---------- 节点搜索 ----------
+  function findNodes(q) {
+    const kw = String(q == null ? '' : q).trim().toLowerCase();
+    if (!kw || !doc) return [];
+    const hid = hiddenSet();
+    return doc.nodes.filter(function (n) {
+      return !hid[n.id] && String(n.text || '').toLowerCase().indexOf(kw) >= 0;
+    }).map(function (n) { return n.id; });
+  }
+
+  function updateFindCount() {
+    const el = layer ? layer.querySelector('#flow-search-count') : null;
+    if (!el) return;
+    if (!find.on || !String(find.q || '').trim()) { el.textContent = ''; return; }
+    if (!find.hits.length) { el.textContent = '无匹配'; return; }
+    el.textContent = '第 ' + (find.idx + 1) + ' / 共 ' + find.hits.length;
+  }
+
+  function centerOn(id) {
+    const n = byId(id); if (!n || !svg) return;
+    const r = svg.getBoundingClientRect();
+    px = r.width / 2 - (n.x + n.w / 2) * zoom;
+    py = r.height / 2 - (n.y + n.h / 2) * zoom;
+    draw();
+  }
+
+  function runFind(reset) {
+    if (!doc) return;
+    find.hits = findNodes(find.q);
+    if (reset || find.idx >= find.hits.length) find.idx = find.hits.length ? 0 : -1;
+    if (find.idx < 0 && find.hits.length) find.idx = 0;
+    if (find.idx >= 0) centerOn(find.hits[find.idx]);
+    else draw();
+  }
+
+  function goFind(delta) {
+    const len = find.hits.length;
+    if (!len) { updateFindCount(); return; }
+    if (find.idx < 0) find.idx = delta > 0 ? 0 : len - 1;
+    else find.idx = (find.idx + delta + len) % len;
+    centerOn(find.hits[find.idx]);
+  }
+
+  function openFind() {
+    ensureLayer();
+    if (!layer) return;
+    const inp = layer.querySelector('#flow-search');
+    if (!inp) return;
+    find.on = true;
+    inp.style.display = 'inline-block';
+    layer.querySelectorAll('.fnav').forEach(function (b) { b.style.display = 'inline-block'; });
+    inp.focus();
+    if (inp.value) inp.select();
+    find.q = inp.value || '';
+    if (String(find.q).trim()) runFind(true);
+    else { find.hits = []; find.idx = -1; updateFindCount(); }
+  }
+
+  function clearFindUI() {
+    find.on = false; find.q = ''; find.hits = []; find.idx = -1;
+    if (!layer) return;
+    const inp = layer.querySelector('#flow-search');
+    if (inp) { inp.value = ''; inp.style.display = 'none'; }
+    layer.querySelectorAll('.fnav').forEach(function (b) { b.style.display = 'none'; });
+    const cnt = layer.querySelector('#flow-search-count');
+    if (cnt) cnt.textContent = '';
+  }
+
+  function closeFind() {
+    clearFindUI();
+    if (active) draw();
+  }
+
   function fit() {
     if (!doc || !doc.nodes.length) return;
     const r = svg.getBoundingClientRect();
     let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
-    doc.nodes.forEach(function (n) {
+    const list = visibleNodes().length ? visibleNodes() : doc.nodes;
+    list.forEach(function (n) {
       x1 = Math.min(x1, n.x); y1 = Math.min(y1, n.y);
       x2 = Math.max(x2, n.x + n.w); y2 = Math.max(y2, n.y + n.h);
     });
@@ -1134,7 +1464,10 @@
   const EXPORT_CSS = '.flow-shape{stroke:#93a1b5;stroke-width:1.4}' +
     '.flow-text{font-size:13px;fill:#2b3445;font-family:"Microsoft YaHei","PingFang SC",sans-serif}' +
     '.flow-edge-line{fill:none;stroke:#7a8699;stroke-width:1.8}' +
-    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}';
+    '.flow-edge-label{font-size:11px;fill:#6b7789;text-anchor:middle;paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}' +
+    '.flow-badge circle{fill:#fff;stroke:#9aa7ba;stroke-width:1.2}' +
+    '.flow-badge text{font-size:9.5px;fill:#5b6472;text-anchor:middle}' +
+    '.flow-node.collapsed .flow-shape{stroke-dasharray:7 4}';
 
   let exportMenu = null, exportOutside = null;
 
@@ -1171,10 +1504,11 @@
     setTimeout(function () { if (exportOutside) document.addEventListener('pointerdown', exportOutside, true); }, 0);
   }
 
-  // 所有节点的包围盒 + 内边距
+  // 可见节点的包围盒 + 内边距
   function contentBounds(pad) {
     let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
-    doc.nodes.forEach(function (n) {
+    const list = visibleNodes().length ? visibleNodes() : doc.nodes;
+    list.forEach(function (n) {
       x1 = Math.min(x1, n.x); y1 = Math.min(y1, n.y);
       x2 = Math.max(x2, n.x + n.w); y2 = Math.max(y2, n.y + n.h);
     });
@@ -1218,8 +1552,12 @@
     bg.setAttribute('fill', '#ffffff');
     out.appendChild(bg);
     const g = document.createElementNS(NS, 'g');
-    doc.edges.forEach(function (ed) { const el = edgeEl(ed, true); if (el) g.appendChild(el); });
-    doc.nodes.forEach(function (n) { g.appendChild(exportNodeEl(n)); });
+    const hid = hiddenSet();
+    doc.edges.forEach(function (ed) {
+      if (hid[ed.from] || hid[ed.to]) return;
+      const el = edgeEl(ed, true); if (el) g.appendChild(el);
+    });
+    doc.nodes.forEach(function (n) { if (hid[n.id]) return; g.appendChild(exportNodeEl(n)); });
     out.appendChild(g);
     return { text: new XMLSerializer().serializeToString(out), w: b.w, h: b.h };
   }
