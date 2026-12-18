@@ -20,6 +20,9 @@
   let spaceDown = false;
   let spacePanned = false;
   let clip = null;         // 剪贴板：{nodes,edges,n}
+  let ctxMenu = null, ctxOutside = null;   // 右键菜单
+  let bulkPanel = null;                    // 批量插入面板
+  let colorRound = 0;                      // 分支配色的轮换起点
   let find = { on: false, q: '', hits: [], idx: -1 };   // 搜索态（不进文档、不进撤销栈）
   let editing = false;
   let closeEditor = null;
@@ -27,6 +30,9 @@
   let bound = false;
 
   const COLORS = ['#ffffff', '#e8f0fe', '#e6f7ef', '#fff7e6', '#fdecea', '#f3e8fd', '#e8f7fb', '#f5f5f5'];
+  // 分支配色沿用同一 8 色板（白色放到最后，避免整支看起来像没上色）
+  const BRANCH_COLORS = ['#e8f0fe', '#e6f7ef', '#fff7e6', '#fdecea', '#f3e8fd', '#e8f7fb', '#f5f5f5', '#ffffff'];
+  const WIDTHS = [110, 150, 220];
   const SHAPES = {
     process: { w: 150, h: 58, label: '▭ 处理' },
     decision: { w: 150, h: 86, label: '◇ 判断' },
@@ -113,6 +119,8 @@
     active = false; doc = null; sel = null; selNodes = []; drag = null; connect = null;
     spaceDown = false; spacePanned = false;
     clearFindUI();
+    closeCtxMenu();
+    closeBulkPanel();
     if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     closeExportMenu();
     if (marquee) { marquee.remove(); marquee = null; }
@@ -167,7 +175,26 @@
     '#flow-search{display:none;width:120px;padding:3px 6px;font:inherit;font-size:12px;border:1px solid #d5dbe5;border-radius:5px;outline:none}' +
     '#flow-search:focus{border-color:#4a90d9}' +
     '#flow-search-count{color:#98a2b3;font-size:11px;white-space:nowrap}' +
-    '#flow-findwrap .fnav{display:none;padding:3px 5px}';
+    '#flow-findwrap .fnav{display:none;padding:3px 5px}' +
+    '.flow-menu{position:fixed;z-index:40;background:#fff;border:1px solid #d5dbe5;border-radius:8px;' +
+    'box-shadow:0 8px 24px rgba(0,0,0,.16);padding:4px;min-width:152px;font-size:12px;color:#333}' +
+    '.flow-menu .mi{padding:6px 10px;border-radius:5px;cursor:pointer;white-space:nowrap}' +
+    '.flow-menu .mi:hover{background:#eef4fd}' +
+    '.flow-menu .sep{height:1px;background:#e6eaf1;margin:4px 2px}' +
+    '.flow-menu .swatches{display:flex;gap:4px;padding:3px 10px 5px}' +
+    '.flow-menu .swatches i{display:block;width:16px;height:16px;border-radius:4px;border:1px solid #c9d2e0;cursor:pointer}' +
+    '#flow-bulk-mask{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(15,23,42,.28);z-index:35;' +
+    'display:flex;align-items:center;justify-content:center}' +
+    '#flow-bulk-mask .bx{width:460px;max-width:92vw;background:#fff;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.22);' +
+    'padding:14px 16px;font-size:13px;color:#2b3445;font-family:"Microsoft YaHei","PingFang SC",sans-serif}' +
+    '#flow-bulk-mask .bx h4{margin:0 0 6px;font-size:13px;font-weight:600}' +
+    '#flow-bulk-mask .tip{color:#98a2b3;font-size:11px;line-height:1.6;margin-bottom:8px}' +
+    '#flow-bulk-mask textarea{width:100%;height:180px;box-sizing:border-box;border:1px solid #d5dbe5;border-radius:6px;' +
+    'padding:8px;font:13px/1.6 Consolas,"Microsoft YaHei",monospace;resize:vertical;outline:none;color:#2b3445}' +
+    '#flow-bulk-mask textarea:focus{border-color:#4a90d9}' +
+    '#flow-bulk-mask .row{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}' +
+    '#flow-bulk-mask button{font:inherit;padding:4px 12px;border:1px solid #d5dbe5;background:#fff;border-radius:5px;cursor:pointer;color:#333}' +
+    '#flow-bulk-mask button.pri{background:#4a90d9;border-color:#4a90d9;color:#fff}';
 
   function injectCSS() {
     if (document.getElementById('flow-style')) return;
@@ -205,6 +232,9 @@
       '<span class="ft-group" id="flow-colors">' + COLORS.map(function (c) {
         return '<i data-color="' + c + '" style="background:' + c + '"></i>';
       }).join('') + '</span>' +
+      '<span class="ft-group"><button data-act="bulk" title="批量插入：粘贴多行结构文本，按行首 Tab / — 自动生成节点树">⌸ 批量插入</button>' +
+      '<button data-act="branchcolor" title="按根节点分支自动配色（再次点击轮换起始色）">🎨 配色</button>' +
+      '<button data-act="width" id="flow-width-btn" title="节点宽度在 窄 110 / 标准 150 / 宽 220 之间循环（多选批量）">⇔ 宽150</button></span>' +
       '<span class="ft-group"><button data-act="layout" title="自动整理成上下分层">⇅ 整理</button>' +
       '<button data-act="tree" title="按父子关系整理成向右生长的树">⇉ 树状</button>' +
       '<button data-act="fit" title="适应窗口">⤢ 适应</button>' +
@@ -214,7 +244,7 @@
       '<span class="ft-group"><button data-act="demo" title="载入示例流程图">📚 示例</button>' +
       '<button data-act="export" title="导出为 PNG 图片 / SVG 矢量图（不含网格与选中效果）">⬇ 导出</button></span>' +
       '<span id="flow-selinfo"></span>' +
-      '<span class="ft-hint">双击改名 · 拖圆点连线 · 中键 / 右键 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级 · 空格 = 折叠/展开 · Ctrl+C/X/V = 复制剪切粘贴 · Alt+↑↓ = 同级换位 · Ctrl+F = 搜索 · 方向键微调(Shift 1px) · 导出 PNG/SVG</span>' +
+      '<span class="ft-hint">双击改名 · 右键单击 = 菜单 · 拖圆点连线 · 中键 / 右键拖 / 空格+左键 = 平移 · 空白左键拖 = 框选 · Shift+点 = 多选 · Tab 加子节点 · Enter 加同级 · 空格 = 折叠/展开 · Ctrl+C/X/V = 复制剪切粘贴 · Alt+↑↓ = 同级换位 · Ctrl+F = 搜索 · 方向键微调(Shift 1px) · 导出 PNG/SVG</span>' +
       '</div>' +
       '<svg id="flow-canvas"><defs>' +
       '<pattern id="flowGrid" width="20" height="20" patternUnits="userSpaceOnUse">' +
@@ -259,6 +289,9 @@
       else if (act === 'fprev') goFind(-1);
       else if (act === 'demo') showDemoMenu(b);
       else if (act === 'export') showExportMenu(b);
+      else if (act === 'bulk') openBulkPanel();
+      else if (act === 'branchcolor') colorBranches();
+      else if (act === 'width') cycleWidth();
     });
 
     const fin = layer.querySelector('#flow-search');
@@ -283,6 +316,7 @@
       zoom = nz;
       draw();
       commitView();
+      closeCtxMenu();
     }, { passive: false });
 
     svg.addEventListener('pointerdown', onDown);
@@ -343,6 +377,7 @@
         e.preventDefault(); e.stopImmediatePropagation(); addSibling(); return;
       }
       if (e.key === 'Escape') {
+        if (ctxMenu) { closeCtxMenu(); e.stopImmediatePropagation(); return; }
         if (exportMenu) { closeExportMenu(); e.stopImmediatePropagation(); return; }
         if (find.on) { closeFind(); e.stopImmediatePropagation(); return; }
         sel = null; selNodes = []; draw(); e.stopImmediatePropagation(); return;
@@ -417,8 +452,8 @@
 
   function updateSelInfo() {
     const el = document.getElementById('flow-selinfo');
-    if (!el) return;
-    el.textContent = selNodes.length ? '已选 ' + selNodes.length + ' 个' : '';
+    if (el) el.textContent = selNodes.length ? '已选 ' + selNodes.length + ' 个' : '';
+    updateWidthBtn();
   }
 
   function byId(id) { return doc.nodes.find(function (n) { return n.id === id; }); }
@@ -586,10 +621,18 @@
     if (document.activeElement && document.activeElement.tagName === 'BUTTON' && document.activeElement.blur) {
       document.activeElement.blur();
     }
-    // 平移：中键 / 右键 / 空格+左键
+    // 平移：中键 / 右键 / 空格+左键（右键位移 <4px 视为单击，抬起后弹右键菜单）
     if (e.button === 1 || e.button === 2 || (e.button === 0 && spaceDown)) {
       if (e.button === 0) spacePanned = true;
-      drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py };
+      if (e.button === 2) {
+        closeCtxMenu();
+        const el0 = document.elementFromPoint(e.clientX, e.clientY) || e.target;
+        const g0 = el0.closest ? el0.closest('[data-node]') : null;
+        const id0 = g0 ? g0.getAttribute('data-node') : null;
+        // 右键落在未选中的节点上时先选中它，菜单里的操作才有目标
+        if (id0 && selNodes.indexOf(id0) < 0) { selNodes = [id0]; sel = { type: 'node', id: id0 }; paintSel(); }
+      }
+      drag = { kind: 'pan', button: e.button, sx: e.clientX, sy: e.clientY, ox: px, oy: py };
       svg.style.cursor = 'grabbing';
       e.preventDefault();
       return;
@@ -617,6 +660,12 @@
       const id = nodeG.getAttribute('data-node');
       const n = byId(id);
       if (!n) return;
+      // 右键点节点：选中它并走"平移"分支，抬起时若没移动就弹菜单（与空白处右键一致）
+      if (e.button === 2) {
+        if (selNodes.indexOf(id) < 0) { selNodes = [id]; sel = { type: 'node', id: id }; paintSel(); }
+        drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, ox: px, oy: py, button: 2 };
+        e.preventDefault(); return;
+      }
       if (e.shiftKey) {
         const i = selNodes.indexOf(id);
         if (i >= 0) {
@@ -688,8 +737,11 @@
     }
     if (!drag) return;
     if (drag.kind === 'pan') {
-      px = drag.ox + (e.clientX - drag.sx);
-      py = drag.oy + (e.clientY - drag.sy);
+      const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+      // 右键按下后的小幅抖动不算平移，避免单击菜单前画面漂移
+      if (drag.button === 2 && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+      px = drag.ox + dx;
+      py = drag.oy + dy;
       draw();
       return;
     }
@@ -738,7 +790,13 @@
       return;
     }
     if (drag && drag.kind === 'node' && drag.moved) { snap(); markDirty(); }
-    if (drag && drag.kind === 'pan') { commitView(); svg.style.cursor = spaceDown ? 'grab' : ''; }
+    if (drag && drag.kind === 'pan') {
+      const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+      const isClick = Math.abs(dx) < 4 && Math.abs(dy) < 4;
+      svg.style.cursor = spaceDown ? 'grab' : '';
+      if (drag.button === 2 && isClick) showCtxMenu(e.clientX, e.clientY);
+      else commitView();
+    }
     if (drag && drag.kind === 'box') {
       if (marquee) marquee.style.display = 'none';
       if (drag.moved) {
@@ -930,6 +988,309 @@
     });
     if (!changed) return;
     snap(); markDirty(); draw();
+  }
+
+  // ---------- 批量插入：结构文本 -> 节点树 ----------
+  // 每行一个节点，行首 Tab / 「—」的个数表示层级，空格缩进按最小缩进量折算层级（兼容 2/4 空格）
+  function parseOutline(text) {
+    const rows = [];
+    let unit = 0;
+    String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n').forEach(function (line) {
+      if (!line.trim()) return;
+      let s = line, tabs = 0, spaces = 0, dash = 0;
+      const ind = s.match(/^[\t ]+/);
+      if (ind) {
+        tabs = (ind[0].match(/\t/g) || []).length;
+        spaces = (ind[0].match(/ /g) || []).length;
+        s = s.slice(ind[0].length);
+      }
+      const dm = s.match(/^[—–\-]+[ \t]*/);
+      if (dm) { dash = (dm[0].match(/[—–\-]/g) || []).length; s = s.slice(dm[0].length); }
+      const txt = s.replace(/\s+$/, '');
+      if (!txt) return;
+      if (spaces > 0 && (!unit || spaces < unit)) unit = spaces;
+      rows.push({ tabs: tabs, spaces: spaces, dash: dash, text: txt });
+    });
+    return rows.map(function (r) {
+      const sp = r.spaces ? Math.max(1, Math.round(r.spaces / (unit || r.spaces))) : 0;
+      return { level: r.tabs + r.dash + sp, text: r.text };
+    });
+  }
+
+  function buildOutlineTree(items) {
+    const roots = [], stack = [];
+    items.forEach(function (it) {
+      const node = { text: it.text, kids: [] };
+      while (stack.length && stack[stack.length - 1].level >= it.level) stack.pop();
+      if (stack.length) stack[stack.length - 1].node.kids.push(node);
+      else roots.push(node);
+      stack.push({ level: it.level, node: node });
+    });
+    return roots;
+  }
+
+  function insertOutline(text) {
+    if (!doc) return false;
+    const items = parseOutline(text);
+    if (!items.length) { toast('请输入要插入的结构文本'); return false; }
+    const par = selNodes.length ? byId(primaryId()) : null;
+    if (par && par.collapsed) par.collapsed = false;
+
+    // 建节点（坐标稍后统一算），return 新节点
+    const made = [];
+    function mk(t, depth) {
+      const shape = (depth === 0 && !par) ? 'term' : 'process';
+      const s = SHAPES[shape];
+      const n = {
+        id: uid(), text: t.text, x: 0, y: 0, w: s.w, h: s.h, shape: shape,
+        fill: depth === 0 ? '#e6f7ef' : '#e8f0fe', _d: depth, _kids: []
+      };
+      made.push(n);
+      t.kids.forEach(function (k) { n._kids.push(mk(k, depth + 1)); });
+      return n;
+    }
+    const tops = buildOutlineTree(items).map(function (r) { return mk(r, 0); });
+
+    // 局部树状布局：深度决定 x（同列取最宽），叶子顺序决定 y，与 treeLayout 的间距一致
+    const maxW = {};
+    made.forEach(function (n) { maxW[n._d] = Math.max(maxW[n._d] || 0, n.w); });
+    const cols = {};
+    let acc = 0;
+    Object.keys(maxW).map(Number).sort(function (a, b) { return a - b; }).forEach(function (d) {
+      cols[d] = acc; acc += maxW[d] + 90;
+    });
+    let cursor = 0;
+    let top = 1e9, bot = -1e9;
+    function place(n) {
+      if (!n._kids.length) {
+        n._ry = cursor;
+        cursor += n.h + 40;
+        return { top: n._ry, bot: n._ry + n.h };
+      }
+      let t1 = 1e9, b1 = -1e9;
+      n._kids.forEach(function (k) {
+        const sp = place(k);
+        t1 = Math.min(t1, sp.top); b1 = Math.max(b1, sp.bot);
+      });
+      n._ry = (t1 + b1) / 2 - n.h / 2;
+      return { top: Math.min(t1, n._ry), bot: Math.max(b1, n._ry + n.h) };
+    }
+    tops.forEach(function (n) {
+      if (tops.length > 1) cursor += 30;
+      const sp = place(n);
+      top = Math.min(top, sp.top); bot = Math.max(bot, sp.bot);
+    });
+    const bh = Math.max(1, bot - top);
+    made.forEach(function (n) { n._ry -= top; });
+
+    // 落位：有选中节点就挂到它右侧，否则放到已有内容的右边空白处
+    let baseX, baseY;
+    if (par) {
+      baseX = par.x + par.w + 90;
+      baseY = par.y + par.h / 2 - bh / 2;
+    } else if (doc.nodes.length) {
+      let maxX = -1e9, minY = 1e9;
+      doc.nodes.forEach(function (n) {
+        maxX = Math.max(maxX, n.x + n.w);
+        minY = Math.min(minY, n.y);
+      });
+      baseX = maxX + 90; baseY = minY;
+    } else {
+      baseX = 120; baseY = 100;
+    }
+    function hits(bx, by) {
+      return made.some(function (n) {
+        const x1 = bx + cols[n._d], y1 = by + n._ry;
+        return doc.nodes.some(function (o) {
+          return x1 < o.x + o.w + 10 && x1 + n.w + 10 > o.x && y1 < o.y + o.h + 10 && y1 + n.h + 10 > o.y;
+        });
+      });
+    }
+    let guard = 0;
+    while (hits(baseX, baseY) && guard++ < 200) baseY += 70;
+
+    made.forEach(function (n) {
+      n.x = Math.round((baseX + cols[n._d]) / SNAP) * SNAP;
+      n.y = Math.round((baseY + n._ry) / SNAP) * SNAP;
+      delete n._d; delete n._ry;
+    });
+    let edgeCnt = 0;
+    made.forEach(function (n) {
+      const kids = n._kids; delete n._kids;
+      doc.nodes.push(n);
+      kids.forEach(function (k) {
+        doc.edges.push({ id: uid(), from: n.id, to: k.id, fs: 'r', ts: 'l' });
+        edgeCnt++;
+      });
+    });
+    if (par) {
+      doc.edges.push({ id: uid(), from: par.id, to: tops[0].id, fs: 'r', ts: 'l' });
+      edgeCnt++;
+    }
+    selNodes = tops.map(function (n) { return n.id; });
+    sel = { type: 'node', id: selNodes[selNodes.length - 1] };
+    snap(); markDirty(); draw(); fit();
+    toast('已插入 ' + made.length + ' 个节点、' + edgeCnt + ' 条连线');
+    return true;
+  }
+
+  function closeBulkPanel() {
+    if (bulkPanel) { bulkPanel.remove(); bulkPanel = null; }
+  }
+
+  function openBulkPanel() {
+    if (!doc) return;
+    if (bulkPanel) { closeBulkPanel(); return; }
+    closeCtxMenu();
+    const mask = document.createElement('div');
+    mask.id = 'flow-bulk-mask';
+    const bx = document.createElement('div');
+    bx.className = 'bx';
+    const h = document.createElement('h4');
+    h.textContent = '批量插入 · 结构文本转节点树';
+    const tip = document.createElement('div');
+    tip.className = 'tip';
+    tip.textContent = '每行一个节点；行首用 Tab 或「—」的个数表示层级（也支持 2/4 空格缩进）。有选中节点时整棵树挂到该节点下。Ctrl+Enter 直接插入。';
+    const ta = document.createElement('textarea');
+    ta.id = 'flow-bulk-text';
+    ta.placeholder = '根节点\n—主题一\n——子项1\n——子项2\n—主题二';
+    const row = document.createElement('div');
+    row.className = 'row';
+    const bc = document.createElement('button');
+    bc.textContent = '取消';
+    const bo = document.createElement('button');
+    bo.className = 'pri';
+    bo.textContent = '插入';
+    row.appendChild(bc); row.appendChild(bo);
+    bx.appendChild(h); bx.appendChild(tip); bx.appendChild(ta); bx.appendChild(row);
+    mask.appendChild(bx);
+    document.body.appendChild(mask);
+    bulkPanel = mask;
+    bc.addEventListener('click', closeBulkPanel);
+    bo.addEventListener('click', function () { if (insertOutline(ta.value)) closeBulkPanel(); });
+    mask.addEventListener('pointerdown', function (e) { if (e.target === mask) closeBulkPanel(); });
+    ta.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); closeBulkPanel(); }
+      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (insertOutline(ta.value)) closeBulkPanel(); }
+    });
+    setTimeout(function () { ta.focus(); }, 20);
+  }
+
+  // ---------- 右键上下文菜单 ----------
+  function closeCtxMenu() {
+    if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; }
+    if (ctxOutside) { document.removeEventListener('pointerdown', ctxOutside, true); ctxOutside = null; }
+  }
+
+  function showCtxMenu(cx, cy) {
+    closeCtxMenu(); closeExportMenu();
+    const m = document.createElement('div');
+    m.id = 'flow-ctx-menu';
+    m.className = 'flow-menu';
+    function sep() { const d = document.createElement('div'); d.className = 'sep'; m.appendChild(d); }
+    function item(label, fn) {
+      const d = document.createElement('div');
+      d.className = 'mi';
+      d.textContent = label;
+      d.addEventListener('click', function () { closeCtxMenu(); fn(); });
+      m.appendChild(d);
+    }
+    item('✎ 编辑文字', function () {
+      const id = primaryId();
+      if (!id) { toast('请先选中节点'); return; }
+      editNode(id);
+    });
+    item('⊟ 折叠/展开', function () { toggleCollapse(); });
+    sep();
+    item('⧉ 复制', function () { copySel(false); });
+    item('✂ 剪切', function () { copySel(true); });
+    item('📋 粘贴', function () { pasteSel(); });
+    sep();
+    const lab = document.createElement('div');
+    lab.className = 'mi';
+    lab.textContent = '改色';
+    lab.style.cssText = 'cursor:default;color:#98a2b3;padding-bottom:0';
+    m.appendChild(lab);
+    const sw = document.createElement('div');
+    sw.className = 'swatches';
+    COLORS.forEach(function (c) {
+      const i = document.createElement('i');
+      i.setAttribute('data-ctxcolor', c);
+      i.style.background = c;
+      i.title = c;
+      i.addEventListener('click', function () { closeCtxMenu(); applyColor(c); });
+      sw.appendChild(i);
+    });
+    m.appendChild(sw);
+    sep();
+    item('🗑 删除', function () { delSel(); });
+    document.body.appendChild(m);
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let left = cx, top = cy;
+    if (left + w > window.innerWidth - 6) left = window.innerWidth - w - 6;
+    if (top + h > window.innerHeight - 6) top = window.innerHeight - h - 6;
+    m.style.left = Math.round(Math.max(6, left)) + 'px';
+    m.style.top = Math.round(Math.max(6, top)) + 'px';
+    ctxMenu = m;
+    ctxOutside = function (e) { if (!m.contains(e.target)) closeCtxMenu(); };
+    setTimeout(function () { if (ctxOutside) document.addEventListener('pointerdown', ctxOutside, true); }, 0);
+  }
+
+  // ---------- 分支自动配色 ----------
+  function colorBranches() {
+    if (!doc || !doc.nodes.length) { toast('当前流程图没有节点'); return; }
+    const hasIn = {};
+    doc.edges.forEach(function (e) { if (e.from !== e.to) hasIn[e.to] = 1; });
+    let roots = doc.nodes.filter(function (n) { return !hasIn[n.id]; });
+    if (!roots.length) roots = doc.nodes.slice(0, 1);   // 全是环时退化处理
+    roots = roots.slice().sort(function (a, b) { return (a.y - b.y) || (a.x - b.x); });
+    colorRound = (colorRound + 1) % BRANCH_COLORS.length;
+    const done = {};
+    let i = 0;
+    roots.forEach(function (r) {
+      const c = BRANCH_COLORS[(colorRound + i) % BRANCH_COLORS.length];
+      i++;
+      const grp = [r.id].concat(descendants(r.id));
+      grp.forEach(function (id) {
+        if (done[id]) return;
+        done[id] = 1;
+        const n = byId(id);
+        if (n) n.fill = c;
+      });
+    });
+    doc.nodes.forEach(function (n, k) {
+      if (done[n.id]) return;
+      n.fill = BRANCH_COLORS[(colorRound + i + k) % BRANCH_COLORS.length];
+    });
+    snap(); markDirty(); draw();
+    toast('已按 ' + roots.length + ' 个分支重新配色');
+  }
+
+  // ---------- 节点宽度三档 ----------
+  function updateWidthBtn() {
+    const b = layer ? layer.querySelector('#flow-width-btn') : null;
+    if (!b) return;
+    const id = primaryId();
+    const n = id ? byId(id) : null;
+    b.textContent = '⇔ 宽' + (n ? Math.round(n.w) : 150);
+  }
+
+  function cycleWidth() {
+    if (!selNodes.length) { toast('请先选中节点'); return; }
+    const id = primaryId();
+    const cur = (id && byId(id)) ? byId(id).w : 150;
+    let i = WIDTHS.indexOf(cur);
+    if (i < 0) i = cur < 110 ? 0 : (cur < 150 ? 0 : (cur < 220 ? 1 : 2));
+    const next = WIDTHS[(i + 1) % WIDTHS.length];
+    let changed = false;
+    selNodes.forEach(function (x) {
+      const n = byId(x);
+      if (n && n.w !== next) { n.w = next; changed = true; }
+    });
+    if (!changed) return;
+    snap(); markDirty(); draw();
+    toast('节点宽度 ' + next + 'px');
   }
 
   function delSel() {
